@@ -156,11 +156,11 @@ lazygit 风格，每个面板各记各的：列表行永不过滤，光标在匹
 | `n` | `session-new` | 新建会话（`/new`）：居中的 *New session* 框询问名字（`Enter` 创建，`Esc` 取消，**留空则以未命名启动** —— `/name` 的 `[name]` 参数不设置）。pi 切换到新会话、面板关闭 |
 | `o` | `session-fork` | 分叉（`/fork`）：居中选择器列出会话的用户消息（光标停在最后一条，和 pi 自带 `/fork` 一致；`j` / `k` 移动，长列表可滚动），`Enter` 选中后 *Fork session?* Yes / No 框确认（`Esc` / No 退回选择器）。分叉从那条消息**之前**开始，pi 把它的文本填回编辑器。非当前会话会先切过去；没有用户消息时提示 *No messages to fork from* |
 | `y` | `session-clone` | 克隆（`/clone`）：*Clone session?* Yes / No 框确认（光标停在 No），随后把活动分支复制到新会话文件、pi 打开它 |
-| `Y` | `session-copy-last-reply` | 复制最后一条 assistant 回复到剪贴板（`/copy`）：只取其文本片段，跳过思考和工具调用；面板保持打开，footer 报告结果（*copied last reply* 或 *no assistant reply to copy*） |
+| `Y` | `session-copy-last-reply` | 复制最后一条 assistant 回复到剪贴板（`/copy`）：只取其文本片段，跳过思考和工具调用。和 pi 1.6 一样，被中断、出错或只调了工具而没有文字的回复会被跳过，复制它之前的那条回答；面板保持打开，footer 报告结果（*copied last reply* 或 *no assistant reply to copy*） |
 | `Space` | `session-toggle-select` | 切换多选：不画标记字形 —— 选中行的标题着色（accent），在长列表里凸显 —— 标题以 `3 selected` 开头。有选中时 `d` 在一次 *Delete N sessions?* 确认后删除全部（跳过 pi 打开的会话；失败的仍列出并保持选中，第一条错误进 footer），而 `r` `o` `y` `e` `S` 拒绝（*cannot act on multiple sessions*）。`Esc` 先清空选中、再按才退出 |
 | `p` | `session-pin` | 置顶 / 取消置顶光标所在会话（有多选时作用于所有选中会话）：只要有未置顶的就整组置顶，否则整组取消置顶。置顶的会话归到列表最上一个 dim 的 `── PINNED ──` 分隔线下（其余在 `── OTHERS ──` 下）、不受排序影响 —— 最后置顶的排在更早置顶的上面；排序和搜索仍然作用于它们，但 `C` / `A` 范围过滤可能挡住其它目录里的置顶会话（其置顶记录会保留）。置顶与归档共同持久化在 `~/.pi/agent/lazy-panel-state.json`；归档会话不会出现在这个列表里（用 `X` 管理）。详见下方「归档」 |
-| `e` | `session-export` | 导出（`/export`）：居中 *Export as* 菜单选 **HTML**（整棵树，由 pi 自己的 `pi --export` 渲染）或 **JSONL**（活动分支，可重新导入），然后 *Export to* 框预填 pi 的默认路径（pi 工作目录下的 `pi-session-<file>.html` / `session-<time>.jsonl`）。相对路径和 `~` 在所有平台通用；目录（已存在，或以 `/` 结尾输入）会在里面用默认文件名。框里 `Esc` 退回菜单；已存在的文件先问 *Overwrite file?*。任意会话都能导出，不只当前会话；面板保持打开，footer 说明文件去向 |
-| `I` | `session-import` | 导入（`/import`）：居中框询问一个会话 `.jsonl`（相对 pi 工作目录，允许 `~`），*Import and switch to it?* Yes / No 框确认，随后文件被复制进当前会话目录（重名加 `-1` 后缀）、pi 切换过去、面板关闭。缺失 / 空 / 非 pi 文件会在 footer 报告，不复制任何东西 |
+| `e` | `session-export` | 导出（`/export`）：居中 *Export as* 菜单选 **HTML**（整棵树，由 pi 自己的 `pi --export` 渲染）或 **JSONL**（活动分支，可重新导入），然后 *Export to* 框预填 pi 的默认路径（pi 工作目录下的 `pi-session-<file>.html` / `session-<time>.jsonl`）。相对路径和 `~` 在所有平台通用；目录（已存在，或以 `/` 结尾输入）会在里面用默认文件名。写不进去的路径（会话文件自己、路径上有一段是文件、没有写权限）在框内拒绝：框不关，原因显示在输入行下面。框里 `Esc` 退回菜单；已存在的文件先问 *Overwrite file?*。任意会话都能导出，不只当前会话；面板保持打开，footer 说明文件去向 |
+| `I` | `session-import` | 导入（`/import`）：居中框询问一个会话 `.jsonl`（相对 pi 工作目录，允许 `~`），*Import and switch to it?* Yes / No 框确认，随后文件被复制进当前会话目录（重名加 `-1` 后缀）、pi 切换过去、面板关闭。空路径、缺失 / 空 / 非 pi 文件在框内拒绝：框不关，原因显示在输入行下面，改完直接再按 `Enter`；不复制任何东西 |
 | `S` | `session-share` | 分享（`/share`）：三项目的地菜单 —— *Auto (Gist first)* / *GitHub Gist* / *Radius*。选中一项本身就是外发确认（Esc / q 不上传任何东西）；初始光标落在 pi 的 `sessionShareDestination`（没配置为 auto）。Auto 优先 Gist：`gh` 已登录就上传 Gist，否则回退 Radius；显式选 Gist / Radius 则绝不切换。显式选 Radius 但没登录时，面板接管 pi 的 `/login radius`：先选账号（OAuth）/ API Key，API Key 在写入 pi 之前先向网关校验（无效只在 footer 报错、不保存）；账号登录再用同一菜单选浏览器 / 设备码，浏览器登录自动开浏览器并把链接复制到剪贴板（不挡面板，Esc 取消等待），设备码显示在只读提示框里（`y` 复制、Esc 取消登录），登录成功自动继续分享。已登录时 Radius 菜单提供 *Share to Radius* / *Sign out of Radius*，退出会先确认再删除本机凭据（网页端会话不失效）。这些菜单的标题栏右侧显示 `Esc/q 关闭`，不再显示会话标题。Radius 把活动分支的 JSONL 发到 pi 的默认网关（返回 canonical 链接）；Gist 路径渲染 HTML 并用 `gh gist create --public=false`，需要已登录的 GitHub CLI。Gist 缺工具 / Auto 两边都不可用时按 pi 的原文提示。链接会复制到剪贴板并显示在 footer |
 | `s` | `session-sort` | 循环排序：recent（最后更新）→ created（创建时间）→ title（按显示的标题 —— 有名字用名字，否则用首条消息预览 —— A–Z，空会话排最后）→ threaded（分叉缩进挂在父会话下）→ …；标题显示当前排序，光标跟随其会话 |
 | `i` | `session-info` | 会话信息居中框（即 `/session` 展示的：名称、模型、消息数、token、费用、创建 / 更新、路径、id）；`y` 复制全部文本，`Esc` / `q` 关闭 |
@@ -253,7 +253,7 @@ lazygit 风格，每个面板各记各的：列表行永不过滤，光标在匹
 | 操作 | 行为 |
 | --- | --- |
 | 滚轮 / 三指上下 | 指针在面板上：滚动该面板的视图（列表只滚动、不移动选中项；CONTENT 按行滚动），不改变焦点。指针在弹窗上：移动选中项（确认框 / 恢复菜单 / fork 选择器 / 帮助 / 树对话框 / 设置 / 上下文占用），或滚动正文（changelog、prompt 预览） |
-| 单击 | 指针在面板上：焦点切到该面板，点在列表项上时同时把光标移到该项。在弹窗里：选中指针下的那一格（分类栏的分类 / 一条设置 / 一个按钮 / 树与列表的一行 / 一个上下文分类） |
+| 单击 | 指针在面板上：焦点切到该面板，点在列表项上时同时把光标移到该项。在弹窗里：选中指针下的那一格（分类栏的分类 / 一条设置 / 一个按钮 / 树与列表的一行 / 一个上下文分类）。在输入框里：把文字光标放到点击的字符上 |
 | 双击 | 等于对该行按 `Enter`：进入会话、折叠 TREE 分支、选中菜单项、执行帮助里的命令、恢复树节点、编辑设置、运行设置里的按钮、打开上下文分类的预览。菜单 / 确认框里两下都要点在同一项上：双击把它弹在指针下面时，接着再点一下只是移动光标 |
 | 点在弹窗外面 / 边框上 | 什么都不做，弹窗不会因为点空白而关闭 |
 | `press` / `move` / `drag` | 一律交回终端，终端自己的文本选择照常可用 |
