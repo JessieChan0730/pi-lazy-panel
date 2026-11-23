@@ -560,7 +560,7 @@ test("loadLastReply: text of the last assistant message on the active branch (un
 	assert.equal(await loadLastReply(s.file), "alternative reply");
 });
 
-test("loadLastReply copies what pi's /copy copies: only the text parts, aborted empty replies skipped", async (t) => {
+test("loadLastReply copies what pi's /copy copies: only the text parts, textless replies of unfinished turns skipped", async (t) => {
 	const dir = tempDir(t);
 	const manager = SessionManager.create(dir, dir);
 	manager.appendMessage(userMessage("q", 1));
@@ -583,12 +583,26 @@ test("loadLastReply copies what pi's /copy copies: only the text parts, aborted 
 	} as unknown as AnyMessage);
 	assert.equal(await loadLastReply(file), "Part one. Part two.");
 
-	// the last reply holding only a tool call has no text: nothing to copy (pi does not fall back further)
+	// pi 1.6 (#12119): a turn that did not end normally and left no text is skipped, so Esc during a
+	// tool call or a provider error still copies the previous answer.
 	manager.appendMessage({
 		...(assistantMessage("", 5) as object),
 		content: [{ type: "toolCall", id: "t2", name: "bash", arguments: { command: "pwd" } }],
 		stopReason: "toolUse",
 	} as unknown as AnyMessage);
+	assert.equal(await loadLastReply(file), "Part one. Part two.");
+	manager.appendMessage({ ...(assistantMessage("", 6) as object), content: [], stopReason: "error", errorMessage: "boom" } as unknown as AnyMessage);
+	assert.equal(await loadLastReply(file), "Part one. Part two.");
+	// whitespace is not text
+	manager.appendMessage({ ...(assistantMessage("  \n", 7) as object), stopReason: "aborted" } as unknown as AnyMessage);
+	assert.equal(await loadLastReply(file), "Part one. Part two.");
+
+	// an aborted reply that already wrote some text is the last reply
+	manager.appendMessage({ ...(assistantMessage("half an ans", 8) as object), stopReason: "aborted" } as unknown as AnyMessage);
+	assert.equal(await loadLastReply(file), "half an ans");
+
+	// a reply that ended normally stays the last reply even without text: nothing to copy, no fallback
+	manager.appendMessage({ ...(assistantMessage("", 9) as object), content: [{ type: "thinking", thinking: "…" }] } as unknown as AnyMessage);
 	assert.equal(await loadLastReply(file), undefined);
 });
 
