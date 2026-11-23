@@ -18,7 +18,7 @@ export class PromptDetailDialog {
 	private spec: PromptDetailSpec | undefined;
 	private scroll = 0;
 	private visible = 1;
-	private cache: { width: number; lines: string[] } | undefined;
+	private cache: { width: number; lines: readonly string[] } | undefined;
 	/** 上一次绘制时这个方框在屏幕上的位置（`overlay()` 里记）；滚轮命中只认这一份。 */
 	private boxRect: BoxRect | undefined;
 

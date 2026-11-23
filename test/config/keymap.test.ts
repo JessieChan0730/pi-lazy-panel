@@ -124,7 +124,11 @@ test("chordFromKeypress: raw bytes become the chord the recorder stores", () => 
 	assert.equal(chordFromKeypress("a"), "a");
 	assert.equal(chordFromKeypress("G"), "shift+g");
 	assert.equal(chordFromKeypress("?"), "?");
-	assert.equal(chordFromKeypress("+"), undefined); // pi-tui cannot match "+" back, so it is not offered
+	// pi-tui 1.x 起 matchesKey 认得 "+"（0.85 认不回来，那时录入器不提供它）；
+	// 录进去的键必须能被 parseChord 读回、再被匹配器认出，三步都要通。
+	assert.equal(chordFromKeypress("+"), "+");
+	assert.deepEqual(parseChord("+"), ["+"]);
+	assert.ok(matchesKeyId("+", "+"));
 	assert.equal(chordFromKeypress("\t"), "tab");
 	assert.equal(chordFromKeypress("\r"), "enter");
 	assert.equal(chordFromKeypress(" "), "space");

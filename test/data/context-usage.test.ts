@@ -182,8 +182,8 @@ test("context prompts preserve live sources and include only embedded memory/ski
 			contextFiles: [{ path: "AGENTS.md", content: "Embedded memory" }, { path: "UNUSED.md", content: "Not embedded" }],
 		},
 		tools: [
-			{ name: "read", description: "Read source", parameters: { type: "object" }, sourceInfo: skill.sourceInfo },
-			{ name: "unused", description: "Inactive tool", parameters: { type: "object" }, sourceInfo: skill.sourceInfo },
+			{ name: "read", description: "Read source", parameters: { type: "object" }, exposure: "direct", sourceInfo: skill.sourceInfo },
+			{ name: "unused", description: "Inactive tool", parameters: { type: "object" }, exposure: "direct", sourceInfo: skill.sourceInfo },
 		],
 	};
 	const info = (await loadContextUsage(file, { live }))!;

@@ -450,8 +450,8 @@ export type ExportContext = Pick<ExtensionCommandContext, "sessionManager">;
 /**
  * Export `sessionFile` to `outputPath` (what `/export` does), for any session, not only the open one.
  *
- * - `html`：交给 `pi --export`（整棵树都在里面，默认显示活动分支；和 CLI 一样不带系统提示词 / 工具
- *   定义，用 pi 的默认主题）。
+ * - `html`：交给 `pi --export`（整棵树都在里面，默认显示活动分支，用 pi 的默认主题；pi 1.5 起
+ *   CLI 导出也带系统提示词和工具定义，更早的版本不带）。
  * - `jsonl`：照搬 pi 的 exportSessionToJsonl：新的 header + 活动分支上的条目，parentId 重新串成一条链。
  *   当前会话用 pi 内存里的 manager（跳转后还没落盘的叶子也算），其他会话读文件。
  *
