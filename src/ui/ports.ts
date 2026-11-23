@@ -53,6 +53,7 @@ import type {
 	ExportFormat,
 	ExportTarget,
 	ForkPoint,
+	ImportProblem,
 	ListScope,
 	RadiusLoginInteraction,
 	RadiusLoginMethod,
@@ -130,6 +131,8 @@ export interface ActionSource {
 	exportTarget?(sessionFile: string, format: ExportFormat, input: string): ExportTarget;
 	/** e in SESSIONS (once the path is picked, and confirmed when it exists): write the export, resolving to its path (/export). */
 	exportSession?(sessionFile: string, format: ExportFormat, outputPath: string): Promise<string>;
+	/** I in SESSIONS, on Enter in the path prompt: what is wrong with the typed file (`undefined` = fine); synchronous, nothing is copied. */
+	importProblem?(input: string): ImportProblem | undefined;
 	/** I in SESSIONS (after confirmation): copy a session JSONL into the session folder and switch to it (/import). */
 	importSession?(input: string): Promise<EnterOutcome>;
 	/** S in SESSIONS (after the destination menu): upload to Radius or a private GitHub gist (/share). */

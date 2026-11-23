@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { initI18n, t } from "../../../src/i18n/index.ts";
 import type { ContextUsageInfo, RestoreOptions, SessionRow, StatusTone } from "../../../src/types.ts";
 import type { FlowHost } from "../../../src/ui/flows/host.ts";
-import { confirmDeleteSession, confirmShareSession, copyLastReply, openContextUsage, resumeSession, startExport, startFork } from "../../../src/ui/flows/session-flows.ts";
+import { confirmDeleteSession, confirmShareSession, copyLastReply, openContextUsage, openImportInput, resumeSession, startExport, startFork } from "../../../src/ui/flows/session-flows.ts";
 import { openTreeFilterMenu, restoreTreeNode, type TreeTarget } from "../../../src/ui/flows/tree-flows.ts";
 import type { ActionSource, DataSource } from "../../../src/ui/ports.ts";
 import { createInitialState } from "../../../src/ui/state.ts";
@@ -318,6 +318,72 @@ test("export: format menu → path prompt → overwrite confirmation, each Esc /
 	assert.equal(h.statuses.at(-1), t("status.exportedTo", { path: "/work/taken.jsonl" }));
 	// 进度是提示色，完成才是 success：「已导出」不能和报错一个颜色。
 	assert.deepEqual(h.tones.slice(-2), [undefined, "success"], "exporting… is a hint, exported is a success");
+});
+
+test("export: a path that cannot be written is refused inside the prompt, in the UI language", () => {
+	const h = fakeHost({
+		actions: {
+			exportTarget: (_file, _format, input) => ({
+				path: input,
+				exists: false,
+				...(input === "/self.jsonl" ? { problem: "session-file" as const } : {}),
+				...(input === "/file/out.html" ? { problem: "not-directory" as const } : {}),
+				...(input === "/etc/out.html" ? { problem: "not-writable" as const } : {}),
+			}),
+			exportSession: async (_file, _format, path) => path,
+		},
+	});
+	startExport(h.host);
+	h.menu().onSelect(0);
+	// InputDialog 在 Enter 时先问 validate：返回文案 = 留在框里显示它，undefined = 放行去 onSubmit。
+	const validate = h.prompt().validate;
+	assert.ok(validate, "the path prompt validates on Enter");
+	assert.equal(validate("/self.jsonl"), t("validate.exportSessionFile"));
+	assert.equal(validate("/file/out.html"), t("validate.exportNotDirectory"));
+	assert.equal(validate("/etc/out.html"), t("validate.exportNotWritable"));
+	assert.equal(validate("/work/fine.html"), undefined);
+	initI18n("zh");
+	try {
+		assert.equal(validate("/etc/out.html"), "没有写入该位置的权限");
+	} finally {
+		initI18n("en");
+	}
+});
+
+test("import: an empty path or a file that cannot be imported is refused inside the prompt; a good one goes on to the confirmation", () => {
+	const imported: string[] = [];
+	const h = fakeHost({
+		actions: {
+			importProblem: (input) => (!input.trim() ? "empty" : input === "gone.jsonl" ? "not-found" : input === "dir" ? "not-file" : input === "zero.jsonl" ? "empty-file" : input === "notes.txt" ? "not-session" : undefined),
+			importSession: async (input) => {
+				imported.push(input);
+				return "switched";
+			},
+		},
+	});
+	openImportInput(h.host, "");
+	const validate = h.prompt().validate;
+	assert.ok(validate, "the import prompt validates on Enter");
+	assert.equal(validate("  "), t("validate.importEmpty"));
+	assert.equal(validate("gone.jsonl"), t("validate.importNotFound"));
+	assert.equal(validate("dir"), t("validate.importNotFile"));
+	assert.equal(validate("zero.jsonl"), t("validate.importEmptyFile"));
+	assert.equal(validate("notes.txt"), t("validate.importNotSession"));
+	assert.equal(validate("good.jsonl"), undefined);
+	// 校验通过才到确认框；No 退回输入框、路径保留，校验仍然挂着。
+	h.prompt().onSubmit("good.jsonl");
+	assert.equal(h.state.mode, "import");
+	h.menu().onSelect(CONFIRM_NO_INDEX);
+	assert.equal(h.prompt().value, "good.jsonl");
+	assert.ok(h.prompt().validate);
+	assert.deepEqual(imported, [], "nothing is imported before Yes");
+});
+
+test("import: without the pre-check action only the empty path is caught up front", () => {
+	const h = fakeHost({ actions: { importSession: async () => "switched" } });
+	openImportInput(h.host, "");
+	assert.equal(h.prompt().validate?.(""), t("validate.importEmpty"));
+	assert.equal(h.prompt().validate?.("anything.jsonl"), undefined);
 });
 
 test("fork: the selector starts on the last user message; No on the confirmation goes back onto the picked one", async () => {

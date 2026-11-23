@@ -3879,7 +3879,7 @@ test("I: type a path, confirm, then import and close; Esc on the confirmation ke
 	assert.equal(h.closed(), true);
 });
 
-test("I: an empty path is reported; a failed import shows the panel again with the reason", async () => {
+test("I: an empty path is refused inside the prompt, which stays open; a failed import shows the panel again with the reason", async () => {
 	const h = makeSessionActionPanel({
 		actions: {
 			importSession: async (input) => {
@@ -3891,12 +3891,16 @@ test("I: an empty path is reported; a failed import shows the panel again with t
 
 	h.panel.handleInput("I");
 	h.panel.handleInput("\r");
-	assert.equal(h.panel.state.mode, "normal");
-	assert.ok(h.footer().includes("import: no file given"), h.footer());
-	assert.equal(dialogAt(h.text(), IMPORT_SESSION_TITLE), undefined);
+	// 空路径：原因写在框里（输入行下面多一行），框不关，接着输入就行。
+	assert.equal(h.panel.state.mode, "import");
+	const refused = dialogAt(h.text(), IMPORT_DIALOG_TITLE);
+	assert.ok(refused, "the prompt stays open");
+	assert.equal(refused.body.length, 2, refused.body.join("|"));
+	assert.ok(refused.body[1]!.includes(t("validate.importEmpty")), refused.body.join("|"));
 
-	h.panel.handleInput("I");
+	// 开始输入后报错那一行就消失。
 	for (const ch of "gone.jsonl") h.panel.handleInput(ch);
+	assert.equal(dialogAt(h.text(), IMPORT_DIALOG_TITLE)?.body.length, 1);
 	h.panel.handleInput("\r");
 	h.panel.handleInput("y");
 	await flush();

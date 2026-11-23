@@ -118,7 +118,22 @@ export interface ExportTarget {
 	path: string;
 	/** A file is already there (the panel asks before overwriting it). */
 	exists: boolean;
+	/** Why writing there cannot work, known before trying (the path prompt shows it and stays open). */
+	problem?: ExportProblem;
 }
+
+/**
+ * What is wrong with an export path, as a code (the UI translates it):
+ * `session-file` = it is the session being exported, `not-directory` = a folder
+ * on the way is a file, `not-writable` = no permission to write there.
+ */
+export type ExportProblem = "session-file" | "not-directory" | "not-writable";
+
+/**
+ * What is wrong with the file typed into the import prompt, as a code (the UI translates it):
+ * `empty` = nothing typed, `empty-file` = a 0-byte file, `not-session` = not a pi session JSONL.
+ */
+export type ImportProblem = "empty" | "not-found" | "not-file" | "empty-file" | "not-session";
 
 /** What SESSIONS `S` (pi's /share) produced: the viewer link and, for a gist, the gist behind it. */
 export interface ShareResult {

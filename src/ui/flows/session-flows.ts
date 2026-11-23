@@ -17,7 +17,9 @@ import type {
 	ContextUsageInfo,
 	DeleteMethod,
 	ExportFormat,
+	ExportProblem,
 	ForkPoint,
+	ImportProblem,
 	RadiusLoginEvent,
 	RadiusLoginInteraction,
 	RadiusLoginMethod,
@@ -473,10 +475,35 @@ function openExportPath(host: FlowHost, job: ExportJob, format: ExportFormat, va
 		// 右上角提示这个框要填什么（而不是会话名，格式菜单上已经显示过会话了）。
 		subject: exportPathSubject(),
 		hints: exportPathHints(),
+		// 事先就知道写不进去的路径（会话文件自己 / 路径上有个文件 / 没权限）留在框里报，
+		// 不用关框后看 footer、再重新按 e 选格式重输一遍。
+		validate: (v) => exportProblemText(resolveTarget(job.file, format, v).problem),
 		onSubmit: (v) => submitExportPath(host, job, format, v),
 		// Esc：退回格式菜单，光标停在刚选的格式上。
 		onCancel: () => openExportMenu(host, job, EXPORT_FORMAT_ORDER.indexOf(format)),
 	});
+}
+
+/** The in-dialog message for an export path that cannot work (`undefined` = no problem). */
+function exportProblemText(problem: ExportProblem | undefined): string | undefined {
+	switch (problem) {
+		case undefined: return undefined;
+		case "session-file": return t("validate.exportSessionFile");
+		case "not-directory": return t("validate.exportNotDirectory");
+		case "not-writable": return t("validate.exportNotWritable");
+	}
+}
+
+/** The in-dialog message for a file that cannot be imported (`undefined` = no problem). */
+function importProblemText(problem: ImportProblem | undefined): string | undefined {
+	switch (problem) {
+		case undefined: return undefined;
+		case "empty": return t("validate.importEmpty");
+		case "not-found": return t("validate.importNotFound");
+		case "not-file": return t("validate.importNotFile");
+		case "empty-file": return t("validate.importEmptyFile");
+		case "not-session": return t("validate.importNotSession");
+	}
 }
 
 /** Enter in the path prompt: export right away, or ask first when a file is already there. */
@@ -530,6 +557,9 @@ export function openImportInput(host: FlowHost, value: string): void {
 		value,
 		subject: importDialogSubject(),
 		hints: importDialogHints(),
+		// 空路径 / 文件不存在 / 不是会话文件：原因留在框里，改完直接再按 Enter（以前是关框后才在 footer 报）。
+		// 没注入 importProblem（测试桩）时只拦空路径，其余仍由导入本身报错。
+		validate: (v) => importProblemText(host.actions?.importProblem ? host.actions.importProblem(v) : v.trim() ? undefined : "empty"),
 		onSubmit: (v) => confirmImport(host, v),
 		onCancel: () => host.closeDialogs(),
 	});
@@ -538,11 +568,6 @@ export function openImportInput(host: FlowHost, value: string): void {
 /** Enter in the import prompt: confirm like pi's /import ("Replace current session with …?"). */
 function confirmImport(host: FlowHost, value: string): void {
 	const path = value.trim();
-	if (!path) {
-		host.closeDialogs();
-		host.setStatus(t("status.importNoFile"));
-		return;
-	}
 	host.openMenu(
 		"import",
 		confirmDialogSpec({

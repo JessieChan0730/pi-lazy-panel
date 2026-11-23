@@ -509,7 +509,6 @@
     "exportedTo": "exported to {{path}}",
     "exportFailed": "export failed: {{error}}",
     "importUnavailable": "import: actions unavailable",
-    "importNoFile": "import: no file given",
     "sharing": "sharing…",
     "shareUnavailable": "share: actions unavailable",
     "shareFailed": "share failed: {{error}}",
@@ -562,5 +561,15 @@
     "delete": "delete",
     "deleteAll": "delete all",
     "toSearch": "{{key}} to search"
+  },
+  "validate": {
+    "exportSessionFile": "that is the session file itself",
+    "exportNotDirectory": "a folder in this path is a file",
+    "exportNotWritable": "no permission to write there",
+    "importEmpty": "type the path of a .jsonl file",
+    "importNotFound": "file not found",
+    "importNotFile": "that is a folder, not a file",
+    "importEmptyFile": "the file is empty",
+    "importNotSession": "not a pi session file"
   }
 }
