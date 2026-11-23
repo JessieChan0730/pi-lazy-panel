@@ -163,9 +163,10 @@ interface Overlay {
 	/** Every key while this is the first open overlay. */
 	handleInput(data: string): void;
 	/**
-	 * Pointer while this is the first open overlay. Only the dialogs with a list or
+	 * Pointer while this is the first open overlay. The dialogs with a list or
 	 * several regions implement it (`SelectDialog`, the tree dialog, help, settings,
-	 * context usage, changelog); the rest keep swallowing clicks and wheels.
+	 * context usage, changelog), and so does the input dialog (a click places the
+	 * text cursor); the rest keep swallowing clicks and wheels.
 	 * `press` / `move` / `drag` never reach it — they stay with the terminal's own
 	 * text selection (see `LazyPanel.handleMouse`).
 	 */
@@ -338,7 +339,7 @@ export class LazyPanel implements Component, Focusable {
 			onReload: () => reloadSettings(this.flowHost),
 		});
 		this.overlays = [
-			widgetOverlay(this.inputDialog),
+			{ ...widgetOverlay(this.inputDialog), handleMouse: (event) => this.inputDialogMouse(event) },
 			{ ...widgetOverlay(this.selectDialog), handleMouse: (event) => this.selectDialogMouse(event) },
 			widgetOverlay(this.noticeDialog),
 			widgetOverlay(this.infoDialog),
@@ -1009,6 +1010,12 @@ export class LazyPanel implements Component, Focusable {
 		else if (event.type === "click") click((event.clickCount ?? 1) >= 2);
 		else return undefined;
 		this.o.requestRender();
+		return { handled: true };
+	}
+
+	/** 输入框：单击输入行把光标放到点击处；滚轮、点边框 / 外面都不做事（也不重画）。 */
+	private inputDialogMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+		if (event.type === "click" && this.inputDialog.click(event.x, event.y)) this.o.requestRender();
 		return { handled: true };
 	}
 
