@@ -191,7 +191,6 @@ test/                        # 目录是 src 分层的镜像：一个模块的�
         └── settings-dialog.test.ts # 设置页渲染：值列对齐、分类详情框、本地只读提示、footer 只留导航键
 
 docs/keybindings.md           # 默认快捷键表，新增 ActionId 时同步更新
-CHANGELOG.md                  # 面向用户的更新说明（英文）：pi 1.5+ 在插件更新后的首次启动显示比上次新的版本段；标题必须是 `## [x.y.z] - 日期`，平时写在 `## [Unreleased]` 下（pi 会跳过没有版本号的段）
 docs/design.md                # 产品设计（原 计划.md）
 docs/progress.md              # 任务进度（原 进度.md），每次开工前先看
 AGENTS.md                     # 仅指向本文件，规则统一在这里维护
@@ -219,7 +218,7 @@ AGENTS.md                     # 仅指向本文件，规则统一在这里维护
 12. 新增功能一定要考虑跨平台，不要使用某些特定平台的特性，比如路径使用`~/` 这个在 windows下是会报错的。
 13. 所有 UI 文案走 `src/i18n` 的 `t()`，中英两份 `src/i18n/locales/{en,zh}.json` 同步维护（英文是基准）；**不要在模块顶层用 `t()` 计算 `export const`**（import 期求值会早于 `initI18n`），需要文案的地方写成函数、渲染时才调用。改完跑 `npm run i18n:check` 确认对齐（空串算未翻译、en 复数 key 必须凑齐 `_one`/`_other`）。i18next 放 `dependencies`（第 6 条只约束那三个 pi 包，不影响新增普通依赖）。
 14. 完成任务前跑 `npm run lint`、`npm run check`、`npm test`、`npm run i18n:check` 确认全过——push 时 pre-push 钩子会检查同样的内容，不过就推不上去；不要用 `--no-verify` 绕过。
-15. 发版只在 `main` 上打 tag：先把改动经 PR 合并进 `main`，切到 `main`（`git pull` 到最新）再打 `vX.Y.Z` 并推送。推 `v*.*.*` tag 会触发 `.github/workflows/release.yml` 自动 `npm publish` + 建 GitHub Release，所以严禁在功能分支上打 release tag；`scripts/pre-push.mjs` 会拦截指向非 main 提交的 release tag 推送。发版的那个 PR 里要把 `CHANGELOG.md` 的 `## [Unreleased]` 改成 `## [X.Y.Z] - 日期`（和 `package.json` 的 version 一致），否则用户升级后看不到这一版的说明。
+15. 发版只在 `main` 上打 tag：先把改动经 PR 合并进 `main`，切到 `main`（`git pull` 到最新）再打 `vX.Y.Z` 并推送。推 `v*.*.*` tag 会触发 `.github/workflows/release.yml` 自动 `npm publish` + 建 GitHub Release，所以严禁在功能分支上打 release tag；`scripts/pre-push.mjs` 会拦截指向非 main 提交的 release tag 推送。
 
 ## 重要文档
 
