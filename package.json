@@ -28,8 +28,7 @@
 		"docs/keybindings.md",
 		"docs/keybindings.zh.md",
 		"docs/theme.md",
-		"README.md",
-		"CHANGELOG.md"
+		"README.md"
 	],
 	"type": "module",
 	"scripts": {
