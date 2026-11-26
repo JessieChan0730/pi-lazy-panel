@@ -44,6 +44,8 @@ pi install git:github.com/JessieChan0730/pi-lazy-panel
 
 安装后在 pi 里执行 `/lazy-panel`（或按 `alt+l`）打开面板，`?` 可查看当前面板的全部快捷键，`,` 打开设置页。
 
+通过 npm 安装时，插件更新后 pi 会在下次启动时显示更新说明；通过 git 安装的不包含这份说明，请查看 [GitHub Releases](https://github.com/JessieChan0730/pi-lazy-panel/releases)。
+
 ## 本地开发
 
 pi 相关的包是 `devDependencies`，克隆后必须先安装依赖：
