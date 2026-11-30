@@ -22,7 +22,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { accessSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, parse, resolve } from "node:path";
@@ -37,7 +37,7 @@ import { EXTENSION_ID, RADIUS_GATEWAY, SPINNER_FRAMES, SPINNER_INTERVAL_MS } fro
 import { loadLastReply } from "../data/content.ts";
 import { RADIUS_PROVIDER_ID } from "./radius-auth.ts";
 import { t } from "../i18n/index.ts";
-import type { DeleteMethod, EnterOutcome, ExportFormat, ExportTarget, SessionShareDestination, ShareResult } from "../types.ts";
+import type { DeleteMethod, EnterOutcome, ExportFormat, ExportProblem, ExportTarget, ImportProblem, SessionShareDestination, ShareResult } from "../types.ts";
 import { resolveUserPath, stripQuotes } from "../utils/paths.ts";
 
 /** The slice of the command context `resumeSession` needs (tests pass plain objects). */
@@ -433,7 +433,32 @@ export function exportTarget(cwd: string, sessionFile: string, format: ExportFor
 	let path = resolveUserPath(cwd, input);
 	if (!path) path = join(cwd, defaultExportName(sessionFile, format));
 	else if (/[\\/]$/.test(typed) || isDirectory(path)) path = join(path, defaultExportName(sessionFile, format));
-	return { path, exists: existsSync(path) };
+	const problem = exportProblem(sessionFile, path);
+	return { path, exists: existsSync(path), ...(problem ? { problem } : {}) };
+}
+
+/**
+ * Why an export to `path` is bound to fail, checked without writing anything.
+ *
+ * 只查事先就能确定的三种情况，其余（磁盘满、pi --export 失败……）仍由导出本身报错：
+ * 输出就是会话文件自己；路径上最近一个已存在的祖先不是目录（mkdir 一定失败）；那个目录不可写。
+ * 目录不存在不算问题，导出时会建。Windows 上 W_OK 只看只读属性，不会误报。
+ */
+function exportProblem(sessionFile: string, path: string): ExportProblem | undefined {
+	if (resolve(path) === resolve(sessionFile)) return "session-file";
+	let ancestor = dirname(path);
+	while (!existsSync(ancestor)) {
+		const parent = dirname(ancestor);
+		if (parent === ancestor) return undefined; // 走到根都不存在（比如没有的盘符），交给导出去报
+		ancestor = parent;
+	}
+	if (!isDirectory(ancestor)) return "not-directory";
+	try {
+		accessSync(ancestor, constants.W_OK);
+	} catch {
+		return "not-writable";
+	}
+	return undefined;
 }
 
 function isDirectory(path: string): boolean {
@@ -450,8 +475,8 @@ export type ExportContext = Pick<ExtensionCommandContext, "sessionManager">;
 /**
  * Export `sessionFile` to `outputPath` (what `/export` does), for any session, not only the open one.
  *
- * - `html`：交给 `pi --export`（整棵树都在里面，默认显示活动分支；和 CLI 一样不带系统提示词 / 工具
- *   定义，用 pi 的默认主题）。
+ * - `html`：交给 `pi --export`（整棵树都在里面，默认显示活动分支，用 pi 的默认主题；pi 1.5 起
+ *   CLI 导出也带系统提示词和工具定义，更早的版本不带）。
  * - `jsonl`：照搬 pi 的 exportSessionToJsonl：新的 header + 活动分支上的条目，parentId 重新串成一条链。
  *   当前会话用 pi 内存里的 manager（跳转后还没落盘的叶子也算），其他会话读文件。
  *
@@ -513,6 +538,46 @@ async function exportHtmlFile(sessionFile: string, outputPath: string, pi: Comma
 		throw new Error(reason || `pi --export exited with code ${result.code}`);
 	}
 	if (!existsSync(outputPath)) throw new Error("pi --export did not write the file");
+}
+
+/** Longest session header we expect on the first line (id, timestamp, cwd, parentSession). */
+const HEADER_PROBE_BYTES = 64 * 1024;
+
+/**
+ * Is the first line a pi session header? pi's own rule (`session-manager.js`):
+ * a JSON object with `type: "session"` and a string `id`. Only the head of the
+ * file is read, so a multi-megabyte session costs the same as a small one.
+ */
+function hasSessionHeader(path: string): boolean {
+	let fd: number | undefined;
+	try {
+		fd = openSync(path, "r");
+		const buffer = Buffer.alloc(HEADER_PROBE_BYTES);
+		const read = readSync(fd, buffer, 0, buffer.length, 0);
+		const line = buffer.toString("utf8", 0, read).split(/\r?\n/).find((l) => l.trim());
+		const header = JSON.parse(line ?? "") as { type?: unknown; id?: unknown };
+		return header.type === "session" && typeof header.id === "string";
+	} catch {
+		return false;
+	} finally {
+		if (fd !== undefined) closeSync(fd);
+	}
+}
+
+/**
+ * What is wrong with the file typed into the import prompt, checked before anything
+ * is copied (`undefined` = worth trying). Same order as `importSession`'s own checks.
+ *
+ * 输入框里按 Enter 时先问这个：有问题就把原因留在框里、不关框，用户改完直接再按 Enter。
+ */
+export function importProblem(cwd: string, input: string): ImportProblem | undefined {
+	const source = resolveUserPath(cwd, input);
+	if (!source) return "empty";
+	if (!existsSync(source)) return "not-found";
+	const stat = statSync(source);
+	if (!stat.isFile()) return "not-file";
+	if (stat.size === 0) return "empty-file";
+	return hasSessionHeader(source) ? undefined : "not-session";
 }
 
 /** The slice import needs: where sessions live, the cwd relative paths are resolved against, and switchSession. */

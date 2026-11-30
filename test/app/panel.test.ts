@@ -2051,6 +2051,85 @@ test("InputDialog is a reusable 3-row prompt: title / value / subject / hints co
 	assert.equal(dlg.isOpen, false);
 });
 
+test("InputDialog.click puts the text cursor on the clicked character; only the text row counts", () => {
+	const dlg = new InputDialog({ theme: fakeTheme, onChange: () => {} });
+	const open = (value: string) => dlg.open({ title: "Rename", value, hints: [], onSubmit: () => {}, onCancel: () => {} });
+	const base = Array.from({ length: 11 }, () => " ".repeat(80));
+	// 80 列终端：框宽 60、左边框在第 10 列；11 行正文里 3 行高的框从第 4 行开始，输入行是第 5 行。
+	const LEFT = 10;
+	const ROW = 5;
+	const TEXT = LEFT + 2; // 左边框 + 一列留白之后才是第一个字符
+	// 点在哪个字符上，下一个字就插在它前面。
+	const typedAt = (x: number, value = "hello world"): string => {
+		open(value);
+		dlg.overlay(base, 80);
+		assert.equal(dlg.click(x, ROW), true);
+		dlg.handleInput("|");
+		return dlg.getValue();
+	};
+	assert.equal(typedAt(TEXT), "|hello world");
+	assert.equal(typedAt(TEXT + 4), "hell|o world");
+	assert.equal(typedAt(TEXT + 5), "hello| world");
+	assert.equal(typedAt(TEXT + 40), "hello world|", "past the end of the text = the end");
+	assert.equal(typedAt(TEXT - 1), "|hello world", "the padding column counts as the first character");
+	// 全角字符占两列：点在它的任意一列都落在这个字前面。
+	assert.equal(typedAt(TEXT + 2, "你好世界"), "你|好世界");
+	assert.equal(typedAt(TEXT + 3, "你好世界"), "你|好世界");
+
+	// 边框、框外、还没画过（不知道框在哪）都不算，光标不动。
+	open("hello");
+	assert.equal(dlg.click(TEXT, ROW), false, "not drawn yet");
+	dlg.overlay(base, 80);
+	assert.equal(dlg.click(LEFT, ROW), false, "left border");
+	assert.equal(dlg.click(TEXT, ROW - 1), false, "top border");
+	assert.equal(dlg.click(TEXT, ROW + 1), false, "bottom border");
+	assert.equal(dlg.click(2, ROW), false, "outside the box");
+	dlg.handleInput("!");
+	assert.equal(dlg.getValue(), "hello!", "the cursor stayed at the end");
+
+	// 文字比输入框宽、横向滚动后，点到的仍是画在那一列上的字符。
+	const long = Array.from({ length: 30 }, (_, i) => String(i % 10).repeat(3)).join("-");
+	open(long);
+	const row = dlg.overlay(base, 80)[ROW]!;
+	const shown = stripTerminalSequences(row).slice(TEXT, TEXT + 20);
+	assert.ok(!long.startsWith(shown), "the field is scrolled to the end");
+	assert.equal(dlg.click(TEXT + 10, ROW), true);
+	dlg.handleInput("|");
+	assert.ok(dlg.getValue().includes(`${shown.slice(0, 10)}|${shown.slice(10)}`), dlg.getValue());
+
+	// 按键录入模式没有文字光标，不响应点击；关掉以后也不响应。
+	dlg.open({ title: "Key", hints: [], capture: true, onSubmit: () => {}, onCancel: () => {} });
+	dlg.overlay(base, 80);
+	assert.equal(dlg.click(TEXT, ROW), false);
+	dlg.close();
+	assert.equal(dlg.click(TEXT, ROW), false);
+});
+
+test("a click in an open prompt moves its cursor and nothing else; the wheel and clicks elsewhere do nothing", async () => {
+	const h = makeSessionActionPanel();
+	await h.panel.load();
+	h.panel.handleInput("r");
+	const lines = h.text();
+	const top = lines.findIndex((l) => l.includes(`┌─ ${renameDialogTitle()} `));
+	const left = lines[top]!.indexOf("┌");
+	assert.ok(top >= 0 && lines[top + 1]!.includes("alpha"), lines[top + 1]);
+	const before = h.panel.state.cursor.sessions;
+
+	// 点在 "alpha" 的 p 上，再打字就插在它前面。
+	assert.deepEqual(h.panel.handleMouse(mouseEvent("click", left + 2 + 2, top + 1)), { handled: true });
+	h.panel.handleInput("X");
+	assert.ok(h.text()[top + 1]!.includes("alXpha"), h.text()[top + 1]);
+
+	// 滚轮、点边框、点到下面的面板：都被吞掉，不动输入框也不动列表。
+	assert.deepEqual(h.panel.handleMouse(mouseEvent("wheel", left + 4, top + 1, { wheelDelta: 3 })), { handled: true });
+	assert.deepEqual(h.panel.handleMouse(mouseEvent("click", left, top + 1)), { handled: true });
+	assert.deepEqual(h.panel.handleMouse(mouseEvent("click", 2, 3)), { handled: true });
+	assert.equal(h.panel.state.cursor.sessions, before);
+	assert.equal(h.panel.state.mode, "rename");
+	h.panel.handleInput("Y");
+	assert.ok(h.text()[top + 1]!.includes("alXYpha"), h.text()[top + 1]);
+});
+
 test("InputDialog capture mode records key presses instead of text", () => {
 	const submitted: string[] = [];
 	let cancelled = 0;
@@ -3879,7 +3958,7 @@ test("I: type a path, confirm, then import and close; Esc on the confirmation ke
 	assert.equal(h.closed(), true);
 });
 
-test("I: an empty path is reported; a failed import shows the panel again with the reason", async () => {
+test("I: an empty path is refused inside the prompt, which stays open; a failed import shows the panel again with the reason", async () => {
 	const h = makeSessionActionPanel({
 		actions: {
 			importSession: async (input) => {
@@ -3891,12 +3970,16 @@ test("I: an empty path is reported; a failed import shows the panel again with t
 
 	h.panel.handleInput("I");
 	h.panel.handleInput("\r");
-	assert.equal(h.panel.state.mode, "normal");
-	assert.ok(h.footer().includes("import: no file given"), h.footer());
-	assert.equal(dialogAt(h.text(), IMPORT_SESSION_TITLE), undefined);
+	// 空路径：原因写在框里（输入行下面多一行），框不关，接着输入就行。
+	assert.equal(h.panel.state.mode, "import");
+	const refused = dialogAt(h.text(), IMPORT_DIALOG_TITLE);
+	assert.ok(refused, "the prompt stays open");
+	assert.equal(refused.body.length, 2, refused.body.join("|"));
+	assert.ok(refused.body[1]!.includes(t("validate.importEmpty")), refused.body.join("|"));
 
-	h.panel.handleInput("I");
+	// 开始输入后报错那一行就消失。
 	for (const ch of "gone.jsonl") h.panel.handleInput(ch);
+	assert.equal(dialogAt(h.text(), IMPORT_DIALOG_TITLE)?.body.length, 1);
 	h.panel.handleInput("\r");
 	h.panel.handleInput("y");
 	await flush();

@@ -6,7 +6,7 @@
  */
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
@@ -26,6 +26,7 @@ import {
 	GH_NOT_INSTALLED,
 	GH_NOT_LOGGED_IN,
 	type ImportContext,
+	importProblem,
 	importSession,
 	type NewSessionContext,
 	newSession,
@@ -560,7 +561,7 @@ test("loadLastReply: text of the last assistant message on the active branch (un
 	assert.equal(await loadLastReply(s.file), "alternative reply");
 });
 
-test("loadLastReply copies what pi's /copy copies: only the text parts, aborted empty replies skipped", async (t) => {
+test("loadLastReply copies what pi's /copy copies: only the text parts, textless replies of unfinished turns skipped", async (t) => {
 	const dir = tempDir(t);
 	const manager = SessionManager.create(dir, dir);
 	manager.appendMessage(userMessage("q", 1));
@@ -583,12 +584,26 @@ test("loadLastReply copies what pi's /copy copies: only the text parts, aborted 
 	} as unknown as AnyMessage);
 	assert.equal(await loadLastReply(file), "Part one. Part two.");
 
-	// the last reply holding only a tool call has no text: nothing to copy (pi does not fall back further)
+	// pi 1.6 (#12119): a turn that did not end normally and left no text is skipped, so Esc during a
+	// tool call or a provider error still copies the previous answer.
 	manager.appendMessage({
 		...(assistantMessage("", 5) as object),
 		content: [{ type: "toolCall", id: "t2", name: "bash", arguments: { command: "pwd" } }],
 		stopReason: "toolUse",
 	} as unknown as AnyMessage);
+	assert.equal(await loadLastReply(file), "Part one. Part two.");
+	manager.appendMessage({ ...(assistantMessage("", 6) as object), content: [], stopReason: "error", errorMessage: "boom" } as unknown as AnyMessage);
+	assert.equal(await loadLastReply(file), "Part one. Part two.");
+	// whitespace is not text
+	manager.appendMessage({ ...(assistantMessage("  \n", 7) as object), stopReason: "aborted" } as unknown as AnyMessage);
+	assert.equal(await loadLastReply(file), "Part one. Part two.");
+
+	// an aborted reply that already wrote some text is the last reply
+	manager.appendMessage({ ...(assistantMessage("half an ans", 8) as object), stopReason: "aborted" } as unknown as AnyMessage);
+	assert.equal(await loadLastReply(file), "half an ans");
+
+	// a reply that ended normally stays the last reply even without text: nothing to copy, no fallback
+	manager.appendMessage({ ...(assistantMessage("", 9) as object), content: [{ type: "thinking", thinking: "…" }] } as unknown as AnyMessage);
 	assert.equal(await loadLastReply(file), undefined);
 });
 
@@ -792,6 +807,57 @@ test("exportTarget: blank = pi's default name in the cwd, folders get the defaul
 	assert.deepEqual(exportTarget(dir, file, "jsonl", "copy.jsonl"), { path: join(dir, "copy.jsonl"), exists: false });
 	writeFileSync(join(dir, "copy.jsonl"), "x");
 	assert.equal(exportTarget(dir, file, "jsonl", '"copy.jsonl"').exists, true);
+});
+
+test("exportTarget flags paths that cannot be written before anything is tried; a missing folder is fine", (t) => {
+	const dir = tempDir(t);
+	const s = makeSession(dir);
+	// folders are created on export, so a path through folders that do not exist yet is no problem
+	assert.equal(exportTarget(dir, s.file, "html", "new/deeper/out.html").problem, undefined);
+	assert.equal(exportTarget(dir, s.file, "jsonl", "copy.jsonl").problem, undefined);
+	// the session being exported (a JSONL export keeps one branch: it would lose data)
+	assert.equal(exportTarget(dir, s.file, "jsonl", s.file).problem, "session-file");
+	// a file where a folder is needed, also further up the path
+	writeFileSync(join(dir, "plain.txt"), "x");
+	assert.equal(exportTarget(dir, s.file, "html", "plain.txt/out.html").problem, "not-directory");
+	assert.equal(exportTarget(dir, s.file, "html", "plain.txt/a/b/out.html").problem, "not-directory");
+	// 只读目录：Windows 的 W_OK 只看只读属性、root 不受权限位限制，这两种情况下没法造出来。
+	if (process.platform !== "win32" && process.getuid?.() !== 0) {
+		const locked = join(dir, "locked");
+		mkdirSync(locked);
+		chmodSync(locked, 0o555);
+		try {
+			assert.equal(exportTarget(dir, s.file, "html", "locked/out.html").problem, "not-writable");
+			assert.equal(exportTarget(dir, s.file, "html", "locked/sub/out.html").problem, "not-writable");
+		} finally {
+			// 马上放开：临时目录的清理先于这里登记的 after 钩子执行，留着只读会让清理失败。
+			chmodSync(locked, 0o755);
+		}
+	}
+});
+
+test("importProblem: what is wrong with the typed file, in importSession's own order, without copying anything", (t) => {
+	const dir = tempDir(t);
+	const s = makeSession(dir);
+	assert.equal(importProblem(dir, "   "), "empty");
+	assert.equal(importProblem(dir, "gone.jsonl"), "not-found");
+	mkdirSync(join(dir, "folder"));
+	assert.equal(importProblem(dir, "folder"), "not-file");
+	writeFileSync(join(dir, "empty.jsonl"), "");
+	assert.equal(importProblem(dir, "empty.jsonl"), "empty-file");
+	// not a session: plain text, JSON of another shape, a header without an id
+	writeFileSync(join(dir, "notes.txt"), "hello\n");
+	assert.equal(importProblem(dir, "notes.txt"), "not-session");
+	writeFileSync(join(dir, "other.jsonl"), '{"type":"message","id":"m1"}\n');
+	assert.equal(importProblem(dir, "other.jsonl"), "not-session");
+	writeFileSync(join(dir, "no-id.jsonl"), '{"type":"session"}\n');
+	assert.equal(importProblem(dir, "no-id.jsonl"), "not-session");
+	// a real session passes, by relative path, quoted, and with leading blank lines
+	assert.equal(importProblem(dir, basename(s.file)), undefined);
+	assert.equal(importProblem(dir, `"${s.file}"`), undefined);
+	writeFileSync(join(dir, "padded.jsonl"), `\n\n${readFileSync(s.file, "utf8")}`);
+	assert.equal(importProblem(dir, "padded.jsonl"), undefined);
+	assert.deepEqual(readdirSync(dir).filter((name) => /-\d+\.jsonl$/.test(name)), [], "nothing was copied");
 });
 
 test("exportSession jsonl: a fresh header plus the active branch re-chained; the open session uses pi's in-memory leaf", async (t) => {

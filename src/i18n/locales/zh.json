@@ -509,7 +509,6 @@
     "exportedTo": "已导出到 {{path}}",
     "exportFailed": "导出失败：{{error}}",
     "importUnavailable": "导入：操作不可用",
-    "importNoFile": "导入：未提供文件",
     "sharing": "正在分享…",
     "shareUnavailable": "分享：操作不可用",
     "shareFailed": "分享失败：{{error}}",
@@ -562,5 +561,15 @@
     "delete": "删除",
     "deleteAll": "全部删除",
     "toSearch": "按 {{key}} 搜索"
+  },
+  "validate": {
+    "exportSessionFile": "这是会话文件本身",
+    "exportNotDirectory": "路径中有一段是文件，不是文件夹",
+    "exportNotWritable": "没有写入该位置的权限",
+    "importEmpty": "请输入 .jsonl 文件的路径",
+    "importNotFound": "文件不存在",
+    "importNotFile": "这是文件夹，不是文件",
+    "importEmptyFile": "文件是空的",
+    "importNotSession": "不是 pi 的会话文件"
   }
 }

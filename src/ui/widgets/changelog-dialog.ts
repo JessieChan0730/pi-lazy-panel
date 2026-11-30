@@ -61,7 +61,7 @@ export class ChangelogDialog {
 	/** 上一次绘制时这个大方框在屏幕上的位置（`overlay()` 里记）；滚轮命中只认这一份。 */
 	private boxRect: BoxRect | undefined;
 	/** Rendered lines cached by (width, markdown) so reopening the same changelog is instant. */
-	private cache: { width: number; markdown: string; lines: string[] } | undefined;
+	private cache: { width: number; markdown: string; lines: readonly string[] } | undefined;
 	/** Body rows visible at the last render, for paging and clamping. */
 	private visible = 10;
 
@@ -147,7 +147,7 @@ export class ChangelogDialog {
 		if (this.boxRect && boxContains(this.boxRect, x, y)) this.scrollBy(delta);
 	}
 
-	private lines(width: number): string[] {
+	private lines(width: number): readonly string[] {
 		const markdown = this.markdown ?? "";
 		if (this.cache?.width === width && this.cache.markdown === markdown) return this.cache.lines;
 		const md = new Markdown(markdown, 1, 0, getMarkdownTheme());

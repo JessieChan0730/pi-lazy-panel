@@ -88,7 +88,7 @@ src/
 │       ├── footer.ts         # 底部一行：模式 + 当前面板快捷键提示（弹窗打开时显示弹窗的提示）
 │       ├── prompt-bar.ts     # 底部一行输入的通用组件（包装 pi-tui Input），搜索栏和树对话框的搜索行基于它
 │       ├── search-bar.ts     # 底部搜索输入：显示 `搜索:`；renderSearchStatus 是回车后的状态行（关键字 + 2/7 + n/N/Esc 提示 + 状态文字）
-│       ├── input-dialog.ts   # 通用的居中单行输入弹窗（包装 pi-tui Input，3 行高）：标题 / 预填值 / 提示 / 回调在 open 时传入
+│       ├── input-dialog.ts   # 通用的居中单行输入弹窗（包装 pi-tui Input，3 行高）：标题 / 预填值 / 提示 / 回调在 open 时传入；`validate` 返回文案时不关框、原因画在输入行下面（导出 / 导入路径、键位录入都用它）；鼠标只有 click()：单击输入行把光标放到点击的字符上（换算交给 pi-tui 的 Input.handleMouse，它的 x 偏移是内部细节，inputClickShift 运行时量一次，不写死）
 │       ├── label-dialog.ts   # T 打标签：InputDialog 的预设（标题 + footer 提示）；给 session 起名等场景照此加预设
 │       ├── dialog-subject.ts # 弹窗标题栏右上角的“作用对象”：nodeSubject（树节点 角色 · 时间，打标签 / Enter 恢复共用）和 sessionSubject（会话 名字或模型 · 更新日期，永不用会被截断的首条消息预览）
 │       ├── select-dialog.ts  # 通用的居中选择菜单（j/k/方向键移动、Enter 确认、Esc 取消，高度 = 选项数 + 2；spec.shortcuts 让某个键直接选中某一项）：标题 / 选项 / 回调在 open 时传入。鼠标走 click()：双击 = Enter 只在两下都点在这个菜单的同一项上时成立，打开菜单的那次连击不会顺手把它答了
@@ -107,7 +107,7 @@ src/
 │       ├── changelog-dialog.ts     # @ 查看 pi 的 changelog：几乎占满终端的弹窗，pi-tui Markdown 按宽度缓存，j/k/方向键/ctrl+d/u/g/G 滚动，Esc / q 关闭（再按 @ 由 app.ts 关闭）
 │       └── session-info-dialog.ts  # i 会话信息弹窗：一行一个字段（Name / Model / Messages / Tokens / Cost / Created / Updated / Path / ID），y 把 sessionInfoText 交给面板复制，Esc / q 关闭
 ├── actions/                  # 副作用层：每个函数包装一个 pi 命令/API，不弹窗，由调用方先确认
-│   ├── session-actions.ts    # resume / delete（先 trash 再 unlink，当前会话拒绝）/ rename / new / fork / clone / copy-reply / copyText；export（HTML 调正在运行的 pi 的 `pi --export`，JSONL 照搬 pi 的活动分支导出）/ import（复制进会话目录再 switchSession）/ share（目的地由 S 菜单传入：Auto 优先 Gist、其次 Radius；Radius 走 `/v1/artifacts`，Gist 走 `gh gist create --public=false`）/ radiusAuthenticated（分享前查 Radius 凭据）。外部命令用 CommandSpec 注入，测试传 node 假脚本
+│   ├── session-actions.ts    # resume / delete（先 trash 再 unlink，当前会话拒绝）/ rename / new / fork / clone / copy-reply / copyText；export（HTML 调正在运行的 pi 的 `pi --export`，JSONL 照搬 pi 的活动分支导出）/ import（复制进会话目录再 switchSession）；路径预检 exportTarget().problem / importProblem（只读不写，返回代码，文案由 flows 翻译，给输入框的 validate 用）/ share（目的地由 S 菜单传入：Auto 优先 Gist、其次 Radius；Radius 走 `/v1/artifacts`，Gist 走 `gh gist create --public=false`）/ radiusAuthenticated（分享前查 Radius 凭据）。外部命令用 CommandSpec 注入，测试传 node 假脚本
 │   ├── radius-auth.ts        # Radius 登录 / 退出：用同一个 auth.json 新建 ModelRuntime，走 pi-ai 的 `/login radius` OAuth / API key 流程，`logout` 删除本地凭据；另含 openExternalUrl。扩展没有 /login API，凭据落盘后运行中的 modelRegistry 按文件版本自动读到
 │   └── tree-actions.ts       # restore / label / copy（已完成；restore 把 No summary / Summarize / custom prompt 透传给 navigateTree）
 ├── data/                     # 数据层：只读适配 pi 的 SessionManager，产出纯数据行，无 UI
@@ -139,12 +139,15 @@ scripts/
 ├── install-hooks.mjs         # npm prepare：装 husky hooks；没有 husky（pi 用 --omit=dev 安装 git 来源插件时）静默跳过
 ├── checks.mjs                # 共享的六项检查实现（commit messages / eslint / i18n text / i18n keys / typecheck / tests）；导出 git / changedCodeFiles / runChecks，pre-push 和 CI 复用，保证两边规则一致
 ├── pre-push.mjs              # pre-push 钩子：从 git stdin 算本次推送新增的提交 + 改动文件，调 checks.mjs 的 runChecks，失败退出码 1
+├── build-changelog.mjs       # 发版时（release.yml，npm publish 之前）用 GitHub Releases 的正文生成包根的 CHANGELOG.md；要发的这一版没有写好正文的 Release（草稿即可）就退出码 1，不让发包
+├── release-notes.mjs         # build-changelog 的纯函数：Release 列表 → pi 能读的 changelog（每版一行 `## [x.y.z] - 日期`、正文标题降级避开 pi 按 `## ` 切段、只收已发布的 + 本次 tag 的草稿）（+ release-notes.d.mts 类型声明）
 └── ci-check.mjs              # CI 入口（npm run ci）：从 PR_BASE_SHA / PR_HEAD_SHA 算 base..head 的提交 + 改动文件，调同一个 runChecks
 
 eslint.config.js              # ESLint flat config
 commitlint.config.js          # 约定式提交（@commitlint/config-conventional）
 .husky/                       # pre-push、commit-msg 两个钩子（_/ 是 husky 生成的，已被忽略）
 .github/workflows/ci.yml      # GitHub Actions：PR（→ main）/ push（main）时装依赖后 npm run ci，跑和 pre-push 同一套检查
+.github/workflows/release.yml # 推 vX.Y.Z tag 时：校验版本 → 用 Release 正文生成 CHANGELOG.md → 检查 → npm publish → 把草稿 Release 转成正式（流程见 docs/release.md）
 
 test/                        # 目录是 src 分层的镜像：一个模块的测试就放到对应层，别再平铺在 test 根下
 ├── smoke.test.ts             # 键位表、搜索解析的冒烟测试（跨层，留在根）
@@ -173,6 +176,8 @@ test/                        # 目录是 src 分层的镜像：一个模块的�
 │   ├── i18n.test.ts          # 语言检测 / 初始化 / 插值 / 复数 / 缺失回退（initI18n / detectLocale / normalizeLocale / t）
 │   ├── i18n-scan.test.ts     # scripts/i18n-usage.mjs：静态 / 动态 key 提取、前缀只覆盖自身子树、复数变体、isKeyPresent
 │   └── lint.test.ts          # i18n/no-hardcoded-text 规则：报 / 不报的场景、只作用于 src
+├── scripts/                  # scripts/ 里的纯函数
+│   └── release-notes.test.ts # scripts/release-notes.mjs：标题降级（代码块不动）、按 pi 的切分规则每版一段且最新在上、中英正文整段保留、本次 tag 的草稿计入、没有 / 空正文拒绝生成、其他草稿 / 预发布 / 更新的版本不收
 └── ui/                       # 渲染层
     ├── ui.test.ts            # 格式化、frame 几何、树过滤 / 折叠、TreeDialog 搜索行、highlightLine / searchMeta、ContentViewport（滚动夹取 / zz 越界 / 行匹配缓存）、CONTENT 标题的 scrollPercent / contentMeta、TreeView（reveal / keepCursorOn / z / 搜索期间暂停折叠）、mouse 命中映射、dialog subject
     ├── key-log.test.ts       # attachKeyLog：没开 LAZY_PANEL_KEY_LOG 时什么都不做、开了逐 chunk 追加且照常把按键交回面板
@@ -191,6 +196,7 @@ test/                        # 目录是 src 分层的镜像：一个模块的�
         └── settings-dialog.test.ts # 设置页渲染：值列对齐、分类详情框、本地只读提示、footer 只留导航键
 
 docs/keybindings.md           # 默认快捷键表，新增 ActionId 时同步更新
+docs/release.md               # 发版流程：先写草稿 Release 再推 tag 的时序、CHANGELOG.md 的生成规则、出岔子怎么办
 docs/design.md                # 产品设计（原 计划.md）
 docs/progress.md              # 任务进度（原 进度.md），每次开工前先看
 AGENTS.md                     # 仅指向本文件，规则统一在这里维护
@@ -218,7 +224,7 @@ AGENTS.md                     # 仅指向本文件，规则统一在这里维护
 12. 新增功能一定要考虑跨平台，不要使用某些特定平台的特性，比如路径使用`~/` 这个在 windows下是会报错的。
 13. 所有 UI 文案走 `src/i18n` 的 `t()`，中英两份 `src/i18n/locales/{en,zh}.json` 同步维护（英文是基准）；**不要在模块顶层用 `t()` 计算 `export const`**（import 期求值会早于 `initI18n`），需要文案的地方写成函数、渲染时才调用。改完跑 `npm run i18n:check` 确认对齐（空串算未翻译、en 复数 key 必须凑齐 `_one`/`_other`）。i18next 放 `dependencies`（第 6 条只约束那三个 pi 包，不影响新增普通依赖）。
 14. 完成任务前跑 `npm run lint`、`npm run check`、`npm test`、`npm run i18n:check` 确认全过——push 时 pre-push 钩子会检查同样的内容，不过就推不上去；不要用 `--no-verify` 绕过。
-15. 发版只在 `main` 上打 tag：先把改动经 PR 合并进 `main`，切到 `main`（`git pull` 到最新）再打 `vX.Y.Z` 并推送。推 `v*.*.*` tag 会触发 `.github/workflows/release.yml` 自动 `npm publish` + 建 GitHub Release，所以严禁在功能分支上打 release tag；`scripts/pre-push.mjs` 会拦截指向非 main 提交的 release tag 推送。
+15. 发版只在 `main` 上打 tag：先把改动经 PR 合并进 `main`，切到 `main`（`git pull` 到最新）再打 `vX.Y.Z` 并推送。推 `v*.*.*` tag 会触发 `.github/workflows/release.yml` 自动 `npm publish` + 建 GitHub Release，所以严禁在功能分支上打 release tag；`scripts/pre-push.mjs` 会拦截指向非 main 提交的 release tag 推送。更新说明只写在 GitHub Release 里，时序固定为：**先把这一版的 Release 写成草稿（tag 填 `vX.Y.Z`，Save draft，不要 Publish），再推 tag**——`release.yml` 在 `npm publish` 之前用全部 Release 的正文生成 `CHANGELOG.md`（pi 1.5+ 在插件更新后的首次启动显示它；文件不进 git，只随 npm 包发出去），没有写好的 Release 就失败、不发包，发包成功后再把草稿转成正式 Release。npm 包发出去就改不了，所以不要先推 tag 再补说明，也不要在仓库里手写 `CHANGELOG.md`。完整步骤和补救办法见 `docs/release.md`。
 
 ## 重要文档
 

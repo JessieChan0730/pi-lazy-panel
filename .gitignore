@@ -7,6 +7,9 @@ Thumbs.db
 .env
 .env.*
 
+# Built from GitHub Releases when publishing (scripts/build-changelog.mjs); ships in the npm package only
+/CHANGELOG.md
+
 # Internal working docs — kept locally, not tracked
 docs/progress.md
 docs/issues.md

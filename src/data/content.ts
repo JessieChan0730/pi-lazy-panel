@@ -83,8 +83,9 @@ export async function loadForkPoints(sessionFile: string): Promise<ForkPoint[]> 
  * Text of the last assistant message on the active branch (what `/copy` copies).
  * `undefined` when there is nothing to copy.
  *
- * 照搬 pi 的 `getLastAssistantText`：跳过中止且没有内容的回复，取最后一条回复里的 text 片段
- * 原样拼接（不含思考过程和工具调用）；这条回复只有工具调用时算没有可复制的，不再往前找。
+ * 照搬 pi 1.6 的 `getLastAssistantText`（#12119）：没有正常结束（中止 / 出错 / 只调了工具）
+ * 又没有文字的回复跳过，继续往前找上一条真正的回答；正常结束（stopReason 为 stop）的回复
+ * 即使没有文字也算最后一条，不再往前找。取到的回复只拼 text 片段（不含思考过程和工具调用）。
  */
 export async function loadLastReply(sessionFile: string): Promise<string | undefined> {
 	const manager = SessionManager.open(sessionFile);
@@ -94,8 +95,9 @@ export async function loadLastReply(sessionFile: string): Promise<string | undef
 		if (entry.type !== "message") continue;
 		const m = entry.message;
 		if (m.role !== "assistant") continue;
-		if (m.stopReason === "aborted" && m.content.length === 0) continue;
-		return textParts(m.content, "").trim() || undefined;
+		const text = textParts(m.content, "").trim();
+		if (m.stopReason !== "stop" && !text) continue;
+		return text || undefined;
 	}
 	return undefined;
 }

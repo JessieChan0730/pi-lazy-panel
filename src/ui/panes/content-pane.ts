@@ -78,7 +78,7 @@ export function layoutContent(blocks: ContentBlock[], inner: number, theme: Them
 		push(isHighlight ? theme.bg("selectedBg", fit(theme.bold(theme.fg("accent", "›")) + headerRaw, inner)) : " " + headerRaw, false);
 
 		const md = new Markdown(block.markdown, 0, 0, mdTheme);
-		let rendered: string[];
+		let rendered: readonly string[];
 		try {
 			rendered = md.render(textW);
 		} catch {

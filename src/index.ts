@@ -26,6 +26,7 @@ import {
 	exportSession,
 	exportTarget,
 	forkSession,
+	importProblem,
 	importSession,
 	isCurrentSession,
 	newSession,
@@ -142,6 +143,7 @@ async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: s
 		// 导出 / 分享的 HTML 走 pi 自己的 `pi --export`；相对路径和默认文件名都按 pi 的工作目录算。
 		exportTarget: (file, format, input) => exportTarget(ctx.cwd, file, format, input),
 		exportSession: (file, format, outputPath) => exportSession(ctx, file, format, outputPath),
+		importProblem: (input) => importProblem(ctx.cwd, input),
 		importSession: (input) => importSession(ctx, input),
 		// 目的地来自 S 菜单（auto / gist / radius；auto 优先 Gist）；凭据用 pi 同一个
 		// modelRegistry（Radius 的 OAuth 刷新由它负责）。当前会话的分享带上内存 manager 和

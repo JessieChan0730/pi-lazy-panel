@@ -44,6 +44,8 @@ pi install git:github.com/JessieChan0730/pi-lazy-panel
 
 After installing, run `/lazy-panel` (or press `alt+l`) inside pi to open the panel; `?` shows all shortcuts for the current pane, and `,` opens the settings page.
 
+After an update, pi shows what changed on its next launch for npm installs. Git installs do not include the changelog; see [GitHub Releases](https://github.com/JessieChan0730/pi-lazy-panel/releases) instead.
+
 ## Local development
 
 The pi-related packages are `devDependencies`, so you must install dependencies after cloning:

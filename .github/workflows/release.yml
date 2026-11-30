@@ -1,13 +1,20 @@
 name: Release
 
 # 推送 vX.Y.Z 形式的 tag 时触发：先跑把关检查，通过后同时发布 npm 包和 GitHub Release。
+#
+# 更新说明只在 GitHub Release 里维护，时序是固定的（docs/release.md）：
+#   1. 推 tag 之前，先在 GitHub 上把这一版的 Release 写成草稿（Save draft，不要 Publish）
+#   2. 推 tag → 本 workflow 读全部 Release 的正文生成 CHANGELOG.md，随 npm 包发出去
+#      （pi 在插件更新后的首次启动显示它）；这一版没有写好的 Release 就在发包之前失败
+#   3. npm 发布成功后，把草稿转成正式 Release
+# npm 包发出去就改不了，所以顺序不能反：不要先发包再补说明。
 on:
   push:
     tags:
       - "v*.*.*"
 
 permissions:
-  contents: write   # 创建 GitHub Release 需要写权限
+  contents: write   # 读草稿 Release、把它转成正式发布都需要写权限
   id-token: write   # npm --provenance（供应链证明）需要 OIDC token
 
 jobs:
@@ -16,9 +23,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          # 拉全历史 + tag，gh release --generate-notes 才能和上一个 tag 做差异
-          fetch-depth: 0
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -41,6 +45,21 @@ jobs:
             exit 1
           fi
 
+      # 用 GitHub Release 的正文生成 CHANGELOG.md（不进 git，只进 npm 包）。
+      # 这一版还没有 Release、或正文为空时在这里失败：补好草稿后 Re-run 这个 workflow 即可，不用重新打 tag。
+      - name: Build CHANGELOG.md from GitHub Releases
+        run: node scripts/build-changelog.mjs "$GITHUB_REF_NAME"
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      # 兜底：确认生成的文件真的会被打进包里（防止 files / .gitignore 以后被改坏）
+      - name: Verify CHANGELOG.md ships in the package
+        run: |
+          if ! npm pack --dry-run --json | node -e "const [pkg] = JSON.parse(require('fs').readFileSync(0, 'utf8')); process.exit(pkg.files.some((f) => f.path === 'CHANGELOG.md') ? 0 : 1)"; then
+            echo "::error::CHANGELOG.md 不在 npm 包的文件列表里，检查 package.json 的 files"
+            exit 1
+          fi
+
       # 发布前跑和 pre-push 同一批把关检查
       # （提交消息 / 改动文件那两项针对 PR，对 tag 构建没意义，这里不跑）
       - name: Lint
@@ -58,8 +77,8 @@ jobs:
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      # 用同一个 tag 建 GitHub Release，发布说明按上一个 tag 的提交自动生成
-      - name: Create GitHub Release
+      # 包已经发出去了，把这一版的草稿 Release 转成正式发布（已经是正式的就什么都不变）
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --title "pi-lazy-panel $GITHUB_REF_NAME" --generate-notes
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

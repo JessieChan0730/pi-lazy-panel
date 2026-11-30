@@ -17,19 +17,63 @@
  * 通用的居中单行输入弹窗：包装 pi-tui `Input`，标题 / 预填值 / 右上角说明 / 回调都在 open 时传入，
  * 打标签、给 session 起名等场景共用同一个组件；快捷键提示由 app.ts 放在底部 footer。
  * 传 `capture` 时改成按键录入（设置页改键位用），不打字。
+ *
+ * 鼠标只做一件事：单击输入行把光标放到点击的位置（`click`）。点边框 / 弹窗外面什么都不做，
+ * 按键录入模式没有光标、也不响应。
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Input, truncateToWidth } from "@earendil-works/pi-tui";
 import { chordFromKeypress, chordLabel, isReservedKey, matchesKeyId } from "../../config/keys.ts";
 import type { KeyHint } from "../../types.ts";
-import { dialogWidth, frame, metaBudget, overlayCentered } from "../frame.ts";
+import { type BoxRect, boxCell, centeredRect, dialogWidth, frame, metaBudget, overlayCentered } from "../frame.ts";
 
 /** Box height: top border, input, bottom border. */
 export const INPUT_DIALOG_HEIGHT = 3;
 
 /** Legacy "End" key sequence; pi-tui's `Input` maps it to "move to line end". */
 const END_KEY = "\x1b[F";
+
+/** Blank columns between the left border and the text (see `render`). */
+const FIELD_PAD = 1;
+
+/** The part of pi-tui's mouse event `Input.handleMouse` reads (it has no public cursor setter). */
+type InputPress = Parameters<NonNullable<Input["handleMouse"]>>[0];
+
+function inputPress(x: number): InputPress {
+	return { type: "press", button: "left", x, y: 0 } as InputPress;
+}
+
+/** Cached answer of `inputClickShift` (`null` = this pi-tui cannot place the cursor by mouse). */
+let clickShift: number | null | undefined;
+
+/**
+ * How far pi-tui's `Input.handleMouse` shifts a click before mapping it to a
+ * character: what must be added to a text column so the cursor lands on it.
+ *
+ * 为什么要量：pi-tui 1.6 的 `Input.handleMouse` 把 x 固定减 2（它默认提示符 "> " 的宽度），
+ * 不管实际的 prompt 是什么；我们的 prompt 是空串，直接传列号光标会偏左两列。这个偏移是它的
+ * 内部细节，运行时的 pi 版本又不由插件决定（peerDependencies 是 *），所以不写死：拿一个
+ * 用完即弃的 Input 点一下第 SAMPLE 列，再打一个字看落在哪，差值就是要补的量。只量一次。
+ * 老版本 pi-tui 没有 `handleMouse` → null，点击什么都不做（和以前一样）。
+ */
+function inputClickShift(): number | null {
+	if (clickShift !== undefined) return clickShift;
+	const SAMPLE = 4;
+	const probe = new Input({ prompt: "" });
+	if (typeof probe.handleMouse !== "function") return (clickShift = null);
+	try {
+		probe.setValue("0123456789");
+		probe.render(40);
+		probe.handleMouse(inputPress(SAMPLE));
+		probe.handleInput("x");
+		const landed = probe.getValue().indexOf("x");
+		clickShift = landed < 0 ? null : SAMPLE - landed;
+	} catch {
+		clickShift = null;
+	}
+	return clickShift;
+}
 
 /** What one prompt looks like; passed to `open`. */
 export interface InputDialogSpec {
@@ -83,6 +127,8 @@ export class InputDialog {
 	private error: string | undefined;
 	/** Keys recorded so far in `capture` mode, as canonical key ids ("ctrl+d", "g", "g"). */
 	private steps: string[] = [];
+	/** Where the box was drawn by the last `overlay`; clicks are mapped with it (drawn = clicked). */
+	private boxRect: BoxRect | undefined;
 
 	constructor(private readonly o: InputDialogOptions) {
 		this.input = new Input({ prompt: "" });
@@ -112,6 +158,7 @@ export class InputDialog {
 		this.spec = spec;
 		this.error = undefined;
 		this.steps = [];
+		this.boxRect = undefined;
 		this.input = this.createInput(spec.value ?? "");
 		this.input.focused = this._focused;
 	}
@@ -120,6 +167,26 @@ export class InputDialog {
 	close(): void {
 		this.spec = undefined;
 		this.steps = [];
+		this.boxRect = undefined;
+	}
+
+	/**
+	 * A click at the cell (x, y) of the panel: on the text row it moves the cursor to
+	 * the clicked character (past the end of the text = the end). Returns whether the
+	 * click did anything, so the panel only redraws then.
+	 *
+	 * 只认输入行：边框、报错那一行、弹窗外面都返回 false（点空白绝不关闭弹窗）。
+	 * 文字比输入框宽、横向滚动时也对：换算交给 pi-tui 的 Input（它记着这次画的起始列）。
+	 */
+	click(x: number, y: number): boolean {
+		if (!this.spec || this.spec.capture) return false;
+		const cell = this.boxRect ? boxCell(this.boxRect, x, y) : undefined;
+		if (!cell || cell.row !== 0) return false;
+		const shift = inputClickShift();
+		if (shift === null) return false;
+		// 点在左侧留白上算点第一个字符。
+		this.input.handleMouse(inputPress(Math.max(0, cell.col - FIELD_PAD) + shift));
+		return true;
 	}
 
 	getValue(): string {
@@ -202,7 +269,7 @@ export class InputDialog {
 		const title = this.spec?.title ?? "";
 		const inner = width - 2;
 		// 输入行左侧留一列空白，光标不会贴着边框。
-		const field = ` ${this.input.render(Math.max(1, inner - 2))[0] ?? ""}`;
+		const field = `${" ".repeat(FIELD_PAD)}${this.input.render(Math.max(1, inner - 2))[0] ?? ""}`;
 		// 标题和说明之间至少留 3 个 ─，否则两者会贴在一起。
 		const meta = truncateToWidth(this.spec?.subject ?? "", metaBudget(width, title) - 3, "…", false);
 		return frame([field, ...(this.error ? [theme.fg("error", ` ${this.error}`)] : [])], {
@@ -219,7 +286,9 @@ export class InputDialog {
 	/** Composite the box centered over the already-rendered panel `lines`. */
 	overlay(lines: string[], termW: number): string[] {
 		const width = dialogWidth(termW);
-		return overlayCentered(lines, this.render(width), width, termW, (s) => this.o.theme.fg("dim", s));
+		const box = this.render(width);
+		this.boxRect = centeredRect(termW, lines.length, width, box.length);
+		return overlayCentered(lines, box, width, termW, (s) => this.o.theme.fg("dim", s), this.boxRect.top);
 	}
 
 	/** New input wired to the current spec; `setValue` leaves the cursor at 0, so move it to the end. */
