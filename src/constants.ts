@@ -53,6 +53,12 @@ export const PANE_IDS = ["sessions", "tree", "content"] as const;
  */
 export const SESSION_SORT_MODES = ["recent", "created", "title", "threaded"] as const;
 
+/** Changelog tabs in the `@` dialog, in left-to-right order. */
+export const CHANGELOG_SOURCES = ["pi", "plugin"] as const;
+
+/** GitHub Releases URL of this plugin, shown when the local package has no CHANGELOG.md (git / dev installs). */
+export const PLUGIN_RELEASES_URL = "https://github.com/JessieChan0730/pi-lazy-panel/releases";
+
 /**
  * Key scope of the full tree dialog (`a` in the tree pane). Its bindings sit on
  * top of the tree pane's, which sit on top of the global ones.

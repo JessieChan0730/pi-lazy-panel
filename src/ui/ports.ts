@@ -46,6 +46,7 @@ export interface ThemeRef {
 }
 
 import type {
+	ChangelogSource,
 	ContentBlock,
 	ContextUsageInfo,
 	DeleteMethod,
@@ -89,8 +90,8 @@ export interface DataSource {
 	loadContextUsage?(sessionFile: string): Promise<ContextUsageInfo | undefined>;
 	/** `o` in SESSIONS: the user messages the fork selector lists (empty = nothing to fork). */
 	loadForkPoints?(sessionFile: string): Promise<ForkPoint[]>;
-	/** `@`: pi's changelog as markdown (what /changelog shows). */
-	loadChangelog?(): Promise<string>;
+	/** `@`: changelog markdown for `source` ("pi" = pi's /changelog, "plugin" = pi-lazy-panel's CHANGELOG.md); `undefined` = file absent. */
+	loadChangelog?(source: ChangelogSource): Promise<string | undefined>;
 }
 
 /**

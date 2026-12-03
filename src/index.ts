@@ -41,7 +41,7 @@ import { loadConfig, loadConfigSync, readConfigSnapshot, saveConfigPatch } from 
 import { loadSessionFileState, updateSessionFileState } from "./config/archive.ts";
 import { loadPiSettings } from "./config/pi-settings.ts";
 import { COMMAND_NAME } from "./constants.ts";
-import { loadChangelog } from "./data/changelog.ts";
+import { loadChangelog, loadPluginChangelog } from "./data/changelog.ts";
 import { loadContent, loadForkPoints, loadSessionInfo } from "./data/content.ts";
 import { loadContextUsage } from "./data/context-usage.ts";
 import { initI18n, t } from "./i18n/index.ts";
@@ -114,7 +114,7 @@ async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: s
 			loadContent(leafEntryId ? { sessionFile: file, leafEntryId } : { sessionFile: file }),
 		loadSessionInfo,
 		loadForkPoints,
-		loadChangelog: () => loadChangelog(),
+		loadChangelog: (source) => (source === "plugin" ? loadPluginChangelog() : loadChangelog()),
 		// 上下文占用：当前会话给 pi footer 那份 + 运行态（系统提示词 / 记忆 / 技能 / 工具定义），其他会话按最后的 model 反查窗口。
 		loadContextUsage: (file) =>
 			loadContextUsage(file, {

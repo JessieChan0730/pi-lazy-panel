@@ -109,7 +109,7 @@ for (const locale of ["en", "zh"] as const) {
 				dialog.handleInput("j");
 				const lines = dialog.render(width, 10);
 				assertHeader(lines, width, `Esc/q ${t("hint.close")}`);
-				if (width >= 60) assert.match(lines[0]!, /2-9\/\d+ · Esc/);
+				if (width >= 60) assert.match(lines[0]!, /2-7\/\d+ · Esc/);
 				dialog.handleInput("\x1b");
 				assert.equal(dialog.isOpen, false);
 			}
