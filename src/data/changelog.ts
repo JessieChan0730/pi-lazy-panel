@@ -11,6 +11,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { getPackageDir } from "@earendil-works/pi-coding-agent";
 
 /** What pi prints when the file has no entries. */
@@ -19,6 +20,11 @@ export const NO_CHANGELOG = "No changelog entries found.";
 /** Path of the running pi's CHANGELOG.md. */
 export function changelogPath(): string {
 	return path.resolve(path.join(getPackageDir(), "CHANGELOG.md"));
+}
+
+/** Path of this plugin's generated CHANGELOG.md (present in npm installs, absent in git/dev checkouts). */
+export function pluginChangelogPath(): string {
+	return path.resolve(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "CHANGELOG.md"));
 }
 
 /**
@@ -60,4 +66,17 @@ export function changelogMarkdown(markdown: string): string {
 export async function loadChangelog(file: string = changelogPath()): Promise<string> {
 	if (!existsSync(file)) return NO_CHANGELOG;
 	return changelogMarkdown(readFileSync(file, "utf-8"));
+}
+
+/**
+ * Read pi-lazy-panel's own changelog. Returns `undefined` when the file is
+ * absent or has no versioned entries (e.g. git/dev checkouts where the
+ * npm-bundled CHANGELOG.md does not exist), so the UI can show a localised hint.
+ *
+ * 读取本插件的 CHANGELOG.md（npm 包里由发版 workflow 生成，git / 本地开发版没有，返回 undefined 给 UI 显示提示）。
+ */
+export async function loadPluginChangelog(file: string = pluginChangelogPath()): Promise<string | undefined> {
+	if (!existsSync(file)) return undefined;
+	const entries = parseChangelog(readFileSync(file, "utf-8"));
+	return entries.length > 0 ? entries.join("\n\n") : undefined;
 }

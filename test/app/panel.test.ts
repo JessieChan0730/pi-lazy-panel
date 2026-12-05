@@ -6,17 +6,20 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { initTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import type { TuiMouseEvent, TuiMouseEventType } from "@earendil-works/pi-tui";
 import { CURSOR_MARKER, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { DEFAULT_KEYMAP } from "../../src/config/keymap.ts";
 import { mergeKeymap } from "../../src/config/config.ts";
+import { PLUGIN_RELEASES_URL } from "../../src/constants.ts";
 import { initI18n, t } from "../../src/i18n/index.ts";
 
-// 测试统一按英文界面断言：先把 i18n 固定成 en（放在其它 src 模块的顶层 t() 别名之前）。
+// 测试统一按英文界面断言：先把 i18n 固定成 en（放在其它 src 模块的顶层 t() 别名之前），并初始化 pi 主题供 Markdown 渲染使用。
 initI18n("en");
+initTheme("dark", false);
 import type {
 	ActionId,
+	ChangelogSource,
 	ContentBlock,
 	ContextUsageInfo,
 	ExportFormat,
@@ -4887,6 +4890,130 @@ test("@ closes the changelog box even while it is still loading, and the late co
 	const lines = panel.render(100).map((l) => stripTerminalSequences(l));
 	assert.equal(dialogAt(lines, "What's New"), undefined, "the late content does not reopen the box");
 	panel.dispose();
+});
+
+test("changelog tabs switch between pi and pi-lazy-panel with keyboard and mouse, caching content and scroll per tab", async () => {
+	const piMd = Array.from({ length: 40 }, (_, i) => `pi-entry-${i + 1}`).join("\n\n");
+	const pluginMd = Array.from({ length: 40 }, (_, i) => `plugin-entry-${i + 1}`).join("\n\n");
+	const loads: ChangelogSource[] = [];
+	const h = makeSessionActionPanel({
+		data: {
+			loadChangelog: async (source) => {
+				loads.push(source);
+				return source === "plugin" ? pluginMd : piMd;
+			},
+		},
+	});
+	await h.panel.load();
+	await settle();
+
+	h.panel.handleInput("@");
+	await flush();
+	await flush();
+	assert.deepEqual(loads, ["pi"]);
+	const initial = dialogAt(h.text(100), "What's New");
+	assert.ok(initial, "changelog dialog is open");
+	assert.ok(initial.body[0]!.includes("pi") && initial.body[0]!.includes("pi-lazy-panel"), initial.body[0]);
+	assert.ok(initial.body.some((l) => l.includes("pi-entry-1")), initial.body.join("\n"));
+	assert.ok(h.footer().includes("Tab/←→ switch"), h.footer());
+
+	// Scroll down on pi, then switch to plugin with Tab: plugin loads on demand and starts at line 1.
+	h.panel.handleInput("j");
+	h.panel.handleInput("j");
+	assert.ok(dialogAt(h.text(100), "What's New")!.title.includes("3-"));
+	h.panel.handleInput("\t");
+	await flush();
+	await flush();
+	assert.deepEqual(loads, ["pi", "plugin"]);
+	const pluginView = dialogAt(h.text(100), "What's New")!;
+	assert.ok(pluginView.body.some((l) => l.includes("plugin-entry-1")), pluginView.body.join("\n"));
+	assert.ok(pluginView.title.includes("1-"), pluginView.title);
+
+	// Scroll plugin, then switch back to pi with ←: cached (no extra load), pi's scroll position is preserved.
+	h.panel.handleInput("j");
+	h.panel.handleInput("\x1b[D");
+	assert.deepEqual(loads, ["pi", "plugin"]);
+	const backToPi = dialogAt(h.text(100), "What's New")!;
+	assert.ok(backToPi.body.some((l) => l.includes("pi-entry-2")), backToPi.body.join("\n"));
+	assert.ok(backToPi.title.includes("3-"), backToPi.title);
+
+	// Click the plugin tab on row 0: switches back to plugin and preserves plugin's scroll.
+	const pluginTab = dialogCell(h, "pi-lazy-panel");
+	h.panel.handleMouse(mouseEvent("click", pluginTab.x, pluginTab.y, { height: 24 }));
+	assert.deepEqual(loads, ["pi", "plugin"]);
+	assert.ok(dialogAt(h.text(100), "What's New")!.title.includes("2-"));
+	assert.ok(dialogAt(h.text(100), "What's New")!.body.some((l) => l.includes("plugin-entry-2")));
+
+	// Click the pi tab on row 0: switches back to pi.
+	const piTab = dialogCell(h, " pi ");
+	h.panel.handleMouse(mouseEvent("click", piTab.x + 1, piTab.y, { height: 24 }));
+	assert.ok(dialogAt(h.text(100), "What's New")!.title.includes("3-"));
+	h.panel.dispose();
+});
+
+test("changelog plugin tab shows a localised GitHub Releases hint when CHANGELOG.md is absent", async () => {
+	const h = makeSessionActionPanel({
+		data: {
+			loadChangelog: async (source) => (source === "plugin" ? undefined : "## [1.0.0]\n\n- pi release"),
+		},
+	});
+	await h.panel.load();
+	await settle();
+	h.panel.handleInput("@");
+	await flush();
+	await flush();
+	h.panel.handleInput("\t");
+	await flush();
+	await flush();
+
+	const enBody = dialogAt(h.text(100), "What's New")!.body.join("\n");
+	assert.ok(enBody.includes("CHANGELOG.md"), enBody);
+	assert.ok(enBody.includes(PLUGIN_RELEASES_URL), enBody);
+
+	// Switching locale updates the missing hint without needing to reload.
+	initI18n("zh");
+	try {
+		const zhBody = dialogAt(h.text(100), t("dialog.changelogTitle"))!.body.join("\n");
+		assert.ok(zhBody.includes("未找到"), zhBody);
+		assert.ok(zhBody.includes(PLUGIN_RELEASES_URL), zhBody);
+	} finally {
+		initI18n("en");
+	}
+	h.panel.dispose();
+});
+
+test("switching changelog tabs while loading prevents a late response from hijacking the active tab", async () => {
+	let releasePi: (md: string) => void = () => {};
+	const h = makeSessionActionPanel({
+		data: {
+			loadChangelog: (source) =>
+				source === "pi"
+					? new Promise<string>((resolve) => {
+							releasePi = resolve;
+						})
+					: Promise.resolve("## [0.3.0]\n\n- plugin ready"),
+		},
+	});
+	await h.panel.load();
+	await settle();
+
+	h.panel.handleInput("@");
+	assert.equal(h.panel.state.mode, "changelog");
+	// Switch to plugin while pi is still loading: plugin renders normally.
+	h.panel.handleInput("\t");
+	await flush();
+	await flush();
+	assert.ok(dialogAt(h.text(100), "What's New")!.body.some((l) => l.includes("plugin ready")));
+
+	// Late pi response resolves: must NOT overwrite the plugin tab, but must be cached for switching back.
+	releasePi("## [1.6.0]\n\n- pi arrived late");
+	await flush();
+	await flush();
+	assert.ok(dialogAt(h.text(100), "What's New")!.body.some((l) => l.includes("plugin ready")));
+
+	h.panel.handleInput("\t");
+	assert.ok(dialogAt(h.text(100), "What's New")!.body.some((l) => l.includes("pi arrived late")));
+	h.panel.dispose();
 });
 
 test("session actions report loader / action failures in the footer and leave nothing open", async () => {

@@ -46,6 +46,7 @@ import { findSessionIndex } from "../data/sessions.ts";
 import { applyTreeFold, defaultFolded, filterTreeRows, nearestListedIndex } from "../data/tree-fold.ts";
 import type {
 	ActionId,
+	ChangelogSource,
 	ContextUsageInfo,
 	EnterOutcome,
 	KeyHint,
@@ -247,8 +248,12 @@ export class LazyPanel implements Component, Focusable {
 	private readonly overlays: Overlay[];
 	/** `overlays` in drawing order: the base layer (the tree dialog) first, then the rest in list order. */
 	private readonly overlaysBottomUp: Overlay[];
-	/** Cached changelog markdown so a second `@` opens instantly (only the first render is slow). */
-	private changelogMd: string | undefined;
+	/** Cached changelog markdown per source (`null` = absent) so switching tabs or reopening `@` is instant. */
+	private readonly changelogMd = new Map<ChangelogSource, string | null>();
+	/** In-flight changelog reads per source so rapid tab toggles share one read. */
+	private readonly changelogInFlight = new Map<ChangelogSource, Promise<string | undefined>>();
+	/** Monotonic sequence for the active changelog load; stale completions still cache, but never hijack the view. */
+	private changelogLoadSeq = 0;
 	/** Ticker that rotates the changelog loading spinner while the markdown is fetched / rendered. */
 	private changelogSpinner: ReturnType<typeof setInterval> | undefined;
 	/** Ticker behind the SESSIONS "running" spinner; it only exists while pi's agent is busy in the current session. */
@@ -316,7 +321,13 @@ export class LazyPanel implements Component, Focusable {
 		});
 		this.infoDialog = new SessionInfoDialog({ theme: o.theme });
 		this.usageDialog = new ContextUsageDialog({ theme: o.theme });
-		this.changelogDialog = new ChangelogDialog({ theme: o.theme, onClose: () => this.closeChangelog() });
+		this.changelogDialog = new ChangelogDialog({
+			theme: o.theme,
+			onClose: () => this.closeChangelog(),
+			onSelectSource: (source) => {
+				void this.loadChangelogSource(source);
+			},
+		});
 		this.settingsDialog = new SettingsDialog({
 			state: this.state.settings,
 			config: {
@@ -1105,12 +1116,14 @@ export class LazyPanel implements Component, Focusable {
 		);
 	}
 
-	/** changelog：只读大文本框，滚轮滚内容（没有可点的行，点击只是被吞掉）。 */
+	/** changelog：滚轮滚内容；点顶部标签栏切来源，点正文只吞掉不做动作。 */
 	private changelogMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		return this.overlayMouse(
 			event,
 			() => this.changelogDialog.wheel(event.x, event.y, event.wheelDelta ?? 0),
-			() => {},
+			() => {
+				this.changelogDialog.click(event.x, event.y);
+			},
 		);
 	}
 
@@ -2103,51 +2116,72 @@ export class LazyPanel implements Component, Focusable {
 		void readSettings(this.flowHost);
 	}
 
-	/** @: show pi's changelog. Rendering the whole file is slow, so the box opens with a loading spinner first. */
+	/** @: show pi's and this plugin's changelogs in a tabbed scrollable box. */
 	private async openChangelog(): Promise<void> {
-		const load = this.o.data.loadChangelog;
-		if (!load) {
+		if (!this.o.data.loadChangelog) {
 			this.setStatus(t("status.changelogUnavailable"));
 			return;
 		}
 		this.state.mode = "changelog";
 		this.status = undefined;
-		// 已经加载过：直接用缓存内容打开，渲染结果按宽度缓存，秒开，不再显示加载中。
-		if (this.changelogMd !== undefined) {
-			this.changelogDialog.setContent(this.changelogMd);
+		await this.loadChangelogSource(this.changelogDialog.activeSource);
+	}
+
+	/**
+	 * Load (or show from cache) one changelog tab. Rendering a large changelog is
+	 * synchronous and slow, so the first uncached load opens with a loading spinner
+	 * and yields a tick before handing the markdown to pi-tui's Markdown.
+	 */
+	private async loadChangelogSource(source: ChangelogSource): Promise<void> {
+		const load = this.o.data.loadChangelog;
+		if (!load) return;
+		const seq = ++this.changelogLoadSeq;
+		// 已经加载过：直接用缓存内容显示（渲染结果按来源 + 宽度缓存），秒开、不再显示加载中。
+		if (this.changelogMd.has(source)) {
+			this.stopChangelogSpinner();
+			this.changelogDialog.setContent(this.changelogMd.get(source) ?? undefined, source);
 			this.o.requestRender();
 			return;
 		}
-		// 首次打开：Markdown 渲染整份 changelog（几千行）是同步的、比较慢。先画出"加载中"的弹窗
-		// （底部转方块 + 文案），让反馈在那次卡顿渲染之前先出现。
-		this.changelogDialog.openLoading();
+		// 首次加载该来源：Markdown 渲染整份 changelog（几千行）是同步的、比较慢。先画出"加载中"的弹窗
+		// （转方块 + 文案），让反馈在那次卡顿渲染之前先出现。
+		this.changelogDialog.openLoading(source);
 		this.startChangelogSpinner();
 		this.o.requestRender();
-		let markdown: string;
+		let pending = this.changelogInFlight.get(source);
+		if (!pending) {
+			pending = load(source);
+			this.changelogInFlight.set(source, pending);
+		}
+		let markdown: string | undefined;
 		try {
-			markdown = await load();
+			markdown = await pending;
 		} catch (err) {
+			if (this.changelogInFlight.get(source) === pending) this.changelogInFlight.delete(source);
+			if (this.disposed || seq !== this.changelogLoadSeq) return;
 			this.stopChangelogSpinner();
-			if (this.disposed) return;
 			this.changelogDialog.close();
 			this.state.mode = this.baseMode();
 			this.setStatus(t("status.changelogFailed", { error: (err as Error).message }), "error");
 			return;
 		}
+		if (this.changelogInFlight.get(source) === pending) this.changelogInFlight.delete(source);
+		// 即使期间用户切走了标签或关掉了弹窗，已经读完的内容也落缓存，下次切回来直接秒开。
+		this.changelogMd.set(source, markdown ?? null);
 		// 先让"加载中"那一帧画出来，再做同步的重渲染（否则两次 requestRender 可能被合并，加载提示看不见）。
 		await new Promise((resolve) => setTimeout(resolve, 0));
-		// 加载期间用户可能已经关掉弹窗或退出了面板。
-		if (this.disposed || !this.changelogDialog.isLoading) {
-			this.stopChangelogSpinner();
+		// 加载期间用户可能已经切到另一个标签、关掉弹窗或退出了面板。
+		if (this.disposed || seq !== this.changelogLoadSeq || !this.changelogDialog.isOpen) {
+			if (seq === this.changelogLoadSeq) this.stopChangelogSpinner();
 			return;
 		}
 		this.stopChangelogSpinner();
-		this.changelogMd = markdown;
-		this.changelogDialog.setContent(markdown);
+		this.changelogDialog.setContent(markdown, source);
 		this.o.requestRender();
 	}
 
 	private closeChangelog(): void {
+		this.changelogLoadSeq++;
 		this.stopChangelogSpinner();
 		this.changelogDialog.close();
 		this.state.mode = this.baseMode();

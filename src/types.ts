@@ -4,7 +4,7 @@
  * Keep this file free of runtime code — types only.
  */
 
-import type { KEY_SCOPES, PANE_IDS, SESSION_SORT_MODES } from "./constants.ts";
+import type { CHANGELOG_SOURCES, KEY_SCOPES, PANE_IDS, SESSION_SORT_MODES } from "./constants.ts";
 import type { Locale } from "./i18n/index.ts";
 
 // ---------------------------------------------------------------------------
@@ -13,6 +13,9 @@ import type { Locale } from "./i18n/index.ts";
 
 /** One of the three focusable panes. */
 export type PaneId = (typeof PANE_IDS)[number];
+
+/** Which changelog tab the `@` dialog shows: pi itself or this plugin (`pi-lazy-panel`). */
+export type ChangelogSource = (typeof CHANGELOG_SOURCES)[number];
 
 /** Which set of sessions the sessions pane lists. */
 export type ListScope = "current-folder" | "all";
