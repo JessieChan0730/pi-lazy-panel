@@ -1,26 +1,31 @@
 /**
  * Authoritative pin/archive state. Legacy pins are read only until the first
  * successful mutation; all subsequent mutations read the latest state under a
- * cross-process lock and replace both lists in one atomic rename.
+ * cross-process lock (`file-lock.ts`) and replace both lists in one atomic rename.
  *
- * Locks are deliberately never stolen (age/PID checks cannot prove ownership).
- * After a crash, close all pi processes before manually removing the lock
- * directory named in the timeout error. A crash may also leave an unused .tmp
- * file; it is never read as state. The temporary file is fsynced before rename;
- * directory fsync is not portable, so power-loss durability depends on the OS.
+ * The lock records its owner (PID, host, timestamp) and reclaims stale locks
+ * left by dead local processes or aged-out unverifiable locks, while never
+ * touching unknown lock contents or a live local owner. A crash may also leave
+ * an unused .tmp file; it is never read as state. The temporary file is fsynced
+ * before rename; directory fsync is not portable, so power-loss durability
+ * depends on the OS.
  */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import fsAsync from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
 import type { SessionFileChange, SessionFileState, SessionFileUpdate } from "../types.ts";
 import { sessionFileKey } from "../utils/session-file-key.ts";
+import { acquireFileLock, type FileLockIo } from "./file-lock.ts";
 
 const STATE_FILE_NAME = "lazy-panel-state.json";
 const LEGACY_FILE_NAME = "lazy-panel-pins.json";
-const LOCK_TIMEOUT_MS = 5000;
-const LOCK_RETRY_MS = 25;
+
+/** File-operation seam for deterministic lock tests; normal callers omit it. */
+export interface SessionStateOptions {
+	io?: Partial<FileLockIo>;
+	lockTimeoutMs?: number;
+}
 
 /** Missing files are empty; malformed or unreadable files are never ignored. */
 export function loadSessionFileState(agentDir: string): SessionFileState {
@@ -43,7 +48,7 @@ export function loadSessionFileState(agentDir: string): SessionFileState {
 }
 
 /** Explicit targets and desired state, never a possibly stale UI snapshot. */
-export async function updateSessionFileState(agentDir: string, change: SessionFileChange): Promise<SessionFileUpdate> {
+export async function updateSessionFileState(agentDir: string, change: SessionFileChange, options: SessionStateOptions = {}): Promise<SessionFileUpdate> {
 	// Capture the request before waiting so caller mutations cannot change it.
 	const type = change.type;
 	const files = parseFiles(change.files, "session state change", "files");
@@ -51,7 +56,11 @@ export async function updateSessionFileState(agentDir: string, change: SessionFi
 	const file = join(dir, STATE_FILE_NAME);
 	const lock = `${file}.lock`;
 	await fsAsync.mkdir(dir, { recursive: true });
-	await acquireLock(lock);
+	const held = await acquireFileLock(lock, {
+		label: "session state",
+		...(options.lockTimeoutMs !== undefined ? { timeoutMs: options.lockTimeoutMs } : {}),
+		...(options.io ? { io: { ...fsAsync, ...options.io } } : {}),
+	});
 
 	let next: SessionFileState;
 	try {
@@ -59,14 +68,14 @@ export async function updateSessionFileState(agentDir: string, change: SessionFi
 		await writeAtomic(file, next);
 	} catch (error) {
 		try {
-			await fsAsync.rmdir(lock);
+			await held.release();
 		} catch (unlockError) {
 			throw new AggregateError([error, unlockError], `Session state update failed; also unable to release lock ${lock}`, { cause: unlockError });
 		}
 		throw error;
 	}
 	try {
-		await fsAsync.rmdir(lock);
+		await held.release();
 	} catch {
 		// 提交点已过去：返回新状态和警告，调用方不能再把它当成回滚。
 		return { ...next, warning: `Cannot release lock ${lock}; close all pi processes before removing this lock directory` };
@@ -153,22 +162,6 @@ function applyChange(state: SessionFileState, change: SessionFileChange): Sessio
 			const unexpected: never = change.type;
 			throw new Error(`Unknown session state change: ${String(unexpected)}`);
 		}
-	}
-}
-
-async function acquireLock(lock: string): Promise<void> {
-	const deadline = performance.now() + LOCK_TIMEOUT_MS;
-	while (true) {
-		try {
-			await fsAsync.mkdir(lock);
-			return;
-		} catch (error) {
-			if (!hasCode(error, "EEXIST")) throw new Error(`Cannot acquire session state lock ${lock}`, { cause: error });
-		}
-		if (performance.now() >= deadline) {
-			throw new Error(`Timed out waiting for session state lock ${lock}; another pi process may be updating it. If a process crashed, close all pi processes before removing this lock directory and retrying`);
-		}
-		await delay(LOCK_RETRY_MS);
 	}
 }
 

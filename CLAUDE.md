@@ -165,8 +165,8 @@ test/                        # 目录是 src 分层的镜像：一个模块的�
 │   ├── keymap.test.ts        # chord 解析、多键序列、scope 链（tree-dialog → tree → global）、用户配置合并、KeySequencer（前缀缓冲 / 超时）
 │   ├── config-store.test.ts  # 配置快照 / 保存：保留无关字段、缩进 / 行尾 / 单行 / 缺尾换行、no-op 不改字节、缺文件不创建、跨进程锁
 │   ├── pi-settings.test.ts   # 临时目录上验证 branchSummary.skipPrompt 的全局 / 项目两级读取、treeFilterMode 映射、sessionShareDestination 的合并与非法值回落
-│   ├── archive.test.ts       # 会话文件状态（pin / archive）：缺失不写、新旧格式迁移、损坏文件保留、原子 rename、Windows 大小写键
-│   └── pins.test.ts          # loadPins / savePins：缺文件与坏 JSON、裸数组兼容、去重与 { pinned } 形状
+│   ├── archive.test.ts       # 会话文件状态（pin / archive）：缺失不写、新旧格式迁移、损坏文件保留、原子 rename、Windows 大小写键、stale lock 回收
+│   └── file-lock.test.ts     # 跨进程文件锁：Windows 释放瞬间 EPERM 瞬态重试与持久权限错误快速失败
 ├── data/                     # 只读适配与纯函数
 │   ├── sessions.test.ts      # findSessionIndex 的路径比较、listArchivedSessions 跨目录、sortSessions 的四种模式 / 置顶 / 分叉线程
 │   ├── search.test.ts        # parseSearchQuery 的限定词解析、matchTreeRow / matchSessionRow / matchesTokens 的匹配规则、findMatchRanges、firstMatchFrom / stepMatch / cycleMatch
