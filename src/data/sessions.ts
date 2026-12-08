@@ -5,11 +5,11 @@
  * `SessionRow` shape used by the sessions pane. No UI code here.
  */
 
-import { resolve } from "node:path";
+import { readFileSync, statSync } from "node:fs";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
 import type { ListScope, SessionListFilter, SessionRow, SessionSortMode } from "../types.ts";
-import { sessionFileKey } from "../utils/session-file-key.ts";
 import { singleLine } from "../utils/format.ts";
+import { sameSessionFile, sessionFileKey } from "../utils/session-file-key.ts";
 
 export interface ListSessionsOptions {
 	cwd: string;
@@ -65,32 +65,78 @@ function toSessionRow(info: SessionInfo): SessionRow {
 	return row;
 }
 
+/** Upper bound on cached `(mtimeMs, size) → lastModel` entries to keep memory bounded across long pi runs. */
+const LAST_MODEL_CACHE_LIMIT = 512;
+
+interface LastModelCacheEntry {
+	mtimeMs: number;
+	size: number;
+	model: string | undefined;
+}
+
+const lastModelCache = new Map<string, LastModelCacheEntry>();
+
 /**
  * Model id of the last `model_change` entry in the session file, if any.
- * `SessionInfo` does not carry it, so we do one cheap read of the file.
+ * `SessionInfo` does not carry it, so we scan lines from the end of the JSONL
+ * and only `JSON.parse` candidate lines instead of instantiating `SessionManager`
+ * for every session in history, caching the result by `(mtimeMs, size)`.
+ *
+ * 从 JSONL 末尾倒扫最后一个 `model_change` 记录，并按 `(mtimeMs, size)` 缓存：
+ * 避免列表加载时对每个历史会话都跑一遍完整的 `SessionManager.open()`。
  */
-function readLastModel(file: string): string | undefined {
+export function readLastModel(file: string): string | undefined {
 	try {
-		const manager = SessionManager.open(file);
-		let model: string | undefined;
-		for (const entry of manager.getEntries()) {
-			if (entry.type === "model_change") model = entry.modelId;
+		const stat = statSync(file);
+		const key = sessionFileKey(file);
+		const cached = lastModelCache.get(key);
+		if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.model;
+
+		const model = scanLastModel(readFileSync(file, "utf8"));
+		if (lastModelCache.size >= LAST_MODEL_CACHE_LIMIT) {
+			const oldest = lastModelCache.keys().next().value;
+			if (oldest !== undefined) lastModelCache.delete(oldest);
 		}
+		lastModelCache.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, model });
 		return model;
 	} catch {
 		return undefined;
 	}
 }
 
+/** Drop the in-process `readLastModel` cache (primarily for tests). */
+export function clearLastModelCache(): void {
+	lastModelCache.clear();
+}
+
+/** Scan JSONL text backwards for the last `model_change` entry's `modelId`. */
+function scanLastModel(text: string): string | undefined {
+	let end = text.length;
+	while (end > 0) {
+		const nl = text.lastIndexOf("\n", end - 1);
+		const start = nl + 1;
+		const raw = text.slice(start, end).trim();
+		end = nl;
+		if (!raw || !raw.includes("model_change")) continue;
+		try {
+			const parsed = JSON.parse(raw) as { type?: unknown; modelId?: unknown };
+			if (parsed && typeof parsed === "object" && parsed.type === "model_change" && typeof parsed.modelId === "string") {
+				return parsed.modelId;
+			}
+		} catch {
+			// Skip malformed JSONL lines, matching SessionManager's resilient loader.
+		}
+	}
+	return undefined;
+}
+
 /**
- * Index of the row whose file is `sessionFile` (paths compared after `resolve`,
- * same rule as `isCurrentSession`), or -1. Used to put the cursor on pi's
- * current session when the panel opens.
+ * Index of the row whose file matches `sessionFile` (via `sameSessionFile`),
+ * or -1. Used to put the cursor on pi's current session when the panel opens.
  */
 export function findSessionIndex(rows: SessionRow[], sessionFile: string | undefined): number {
 	if (!sessionFile) return -1;
-	const target = resolve(sessionFile);
-	return rows.findIndex((row) => resolve(row.file) === target);
+	return rows.findIndex((row) => sameSessionFile(row.file, sessionFile));
 }
 
 /**
@@ -117,8 +163,15 @@ export function sortSessions(rows: SessionRow[], mode: SessionSortMode, pinned: 
 	for (const row of rows) (order.has(sessionFileKey(row.file)) ? top : rest).push(row);
 	// 置顶区按 pinned 里的位置排（最后置顶的在最前），且不缩进（threaded 也拉平）。
 	top.sort((a, b) => order.get(sessionFileKey(a.file))! - order.get(sessionFileKey(b.file))!);
-	const flat = top.map(({ threadDepth: _drop, ...row }) => row);
+	const flat = top.map(stripThreadDepth);
 	return [...flat, ...sortByMode(rest, mode)];
+}
+
+/** Clear any stale `threadDepth` left over from an earlier `threaded` sort. */
+function stripThreadDepth(row: SessionRow): SessionRow {
+	if (row.threadDepth === undefined) return row;
+	const { threadDepth: _drop, ...flat } = row;
+	return flat;
 }
 
 /** Sort by the chosen mode only (no pinning); see `sortSessions`. */
@@ -126,11 +179,11 @@ function sortByMode(rows: SessionRow[], mode: SessionSortMode): SessionRow[] {
 	const byRecent = (a: SessionRow, b: SessionRow) => b.updatedAt - a.updatedAt;
 	switch (mode) {
 		case "recent":
-			return [...rows].sort(byRecent);
+			return rows.map(stripThreadDepth).sort(byRecent);
 		case "created":
-			return [...rows].sort((a, b) => b.createdAt - a.createdAt || byRecent(a, b));
+			return rows.map(stripThreadDepth).sort((a, b) => b.createdAt - a.createdAt || byRecent(a, b));
 		case "title":
-			return [...rows].sort((a, b) => compareTitles(a, b) || byRecent(a, b));
+			return rows.map(stripThreadDepth).sort((a, b) => compareTitles(a, b) || byRecent(a, b));
 		case "threaded":
 			return sortThreaded(rows, byRecent);
 	}
@@ -166,15 +219,16 @@ function titleGroup(title: string): number {
  * sessions forked from it. Rows whose parent is unknown are treated as roots.
  */
 function sortThreaded(rows: SessionRow[], cmp: (a: SessionRow, b: SessionRow) => number): SessionRow[] {
-	const byFile = new Map(rows.map((r) => [r.file, r]));
+	const byKey = new Map(rows.map((r) => [sessionFileKey(r.file), r]));
 	const children = new Map<string, SessionRow[]>();
 	const roots: SessionRow[] = [];
 	for (const row of rows) {
-		const parent = row.parentFile;
-		if (parent && byFile.has(parent) && parent !== row.file) {
-			const list = children.get(parent) ?? [];
+		const rowKey = sessionFileKey(row.file);
+		const parentKey = row.parentFile ? sessionFileKey(row.parentFile) : undefined;
+		if (parentKey && byKey.has(parentKey) && parentKey !== rowKey) {
+			const list = children.get(parentKey) ?? [];
 			list.push(row);
-			children.set(parent, list);
+			children.set(parentKey, list);
 		} else {
 			roots.push(row);
 		}
@@ -182,10 +236,11 @@ function sortThreaded(rows: SessionRow[], cmp: (a: SessionRow, b: SessionRow) =>
 	const out: SessionRow[] = [];
 	const seen = new Set<string>();
 	const visit = (row: SessionRow, depth: number) => {
-		if (seen.has(row.file)) return;
-		seen.add(row.file);
+		const rowKey = sessionFileKey(row.file);
+		if (seen.has(rowKey)) return;
+		seen.add(rowKey);
 		out.push({ ...row, threadDepth: depth });
-		for (const child of (children.get(row.file) ?? []).sort(cmp)) visit(child, depth + 1);
+		for (const child of (children.get(rowKey) ?? []).sort(cmp)) visit(child, depth + 1);
 	};
 	for (const root of roots.sort(cmp)) visit(root, 0);
 	// Defensive: rows in a parent cycle never became reachable from a root.

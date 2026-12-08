@@ -21,7 +21,6 @@
  * itself is never filtered.
  */
 
-import { resolve } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { RUNNING_FRAMES } from "../../constants.ts";
@@ -31,6 +30,7 @@ import { formatShortDate, shortenPath } from "../../utils/format.ts";
 import { cursorTone } from "../cursor-tone.ts";
 import { fit, frame, metaBudget } from "../frame.ts";
 import { highlightLine, matchStyle, searchMeta } from "../search-highlight.ts";
+import { sameSessionFile } from "../../utils/session-file-key.ts";
 
 export interface SessionsPaneProps {
 	rows: SessionRow[];
@@ -132,8 +132,6 @@ export function renderSessionsPane(p: SessionsPaneProps, width: number, height: 
 	if (p.rows.length === 0) {
 		body.push(theme.fg("muted", ` ${p.emptyMessage ?? t("pane.sessionsEmpty")}`));
 	} else {
-		// pi 当前打开的会话（比较解析后的路径，和 findSessionIndex 一致）：这一行会带 current 标记。
-		const currentResolved = p.currentFile ? resolve(p.currentFile) : undefined;
 		const pinnedCount = p.pinnedCount ?? 0;
 		// 先把整份内容排成行缓冲（会话 2 行、分隔线 3 行：空 / 横线 / 空），再按行窗口切片。
 		const lines: string[] = [];
@@ -145,7 +143,7 @@ export function renderSessionsPane(p: SessionsPaneProps, width: number, height: 
 			const i = el.index;
 			const row = p.rows[i]!;
 			const isCursor = i === p.cursor;
-			const isCurrent = currentResolved !== undefined && resolve(row.file) === currentResolved;
+			const isCurrent = sameSessionFile(row.file, p.currentFile);
 			const rowLines = renderRow(row, inner, isCursor, isCurrent, p);
 			// 搜索命中的行：两行里出现的关键词都加高亮，光标所在的当前匹配再加强调。
 			const search = p.search;

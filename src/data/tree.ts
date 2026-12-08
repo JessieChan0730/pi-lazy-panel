@@ -5,15 +5,17 @@
  * (mirrors what pi's `/tree` shows). No UI code here.
  */
 
-import { SessionManager, type SessionEntry, type SessionTreeNode } from "@earendil-works/pi-coding-agent";
+import { type ExtensionCommandContext, SessionManager, type SessionEntry, type SessionTreeNode } from "@earendil-works/pi-coding-agent";
 import type { TreeFilter, TreeRow } from "../types.ts";
 import { singleLine } from "../utils/format.ts";
 import { resolveContentLeaf } from "./content.ts";
 import { filterTreeRows } from "./tree-fold.ts";
 
-/** Load the entry tree for a session file. */
-export async function loadTree(sessionFile: string): Promise<TreeRow[]> {
-	const manager = SessionManager.open(sessionFile);
+export type TreeSessionReader = Pick<ExtensionCommandContext["sessionManager"], "getTree" | "getBranch" | "getEntries" | "getLeafId">;
+
+/** Load the entry tree for a session file (or an already-opened `manager`). */
+export async function loadTree(sessionFile: string, reader?: TreeSessionReader): Promise<TreeRow[]> {
+	const manager = reader ?? SessionManager.open(sessionFile);
 	const activeIds = new Set(manager.getBranch(resolveContentLeaf(manager)).map((e) => e.id));
 	const leafIds = effectiveLeafIds(manager);
 	const rows: TreeRow[] = [];
@@ -151,8 +153,12 @@ function assistantText(content: Part[]): string {
  *
  * Returns `undefined` when the entry is missing or has no text.
  */
-export function loadNodeText(sessionFile: string, entryId: string): string | undefined {
-	const manager = SessionManager.open(sessionFile);
+export function loadNodeText(
+	sessionFile: string,
+	entryId: string,
+	reader?: Pick<ExtensionCommandContext["sessionManager"], "getEntry">,
+): string | undefined {
+	const manager = reader ?? SessionManager.open(sessionFile);
 	const entry = manager.getEntry(entryId);
 	if (!entry) return undefined;
 	let text: string | undefined;

@@ -40,9 +40,9 @@ import { DEFAULT_KEYMAP, FOCUS_ACTIONS, isDisabledIn, paneTitleText, TREE_DIALOG
 import { DEFAULT_OPEN_SHORTCUT, LEFT_COLUMN_RATIO, PANE_IDS, RUNNING_INTERVAL_MS, SESSION_SORT_MODES, SPINNER_INTERVAL_MS, TREE_DIALOG_SCOPE } from "../constants.ts";
 import { t } from "../i18n/index.ts";
 import { clamp, findLastIndex, indicesWhere } from "../utils/indices.ts";
-import { sessionFileKey } from "../utils/session-file-key.ts";
+import { sameSessionFile, sessionFileKey } from "../utils/session-file-key.ts";
 import { cycleMatch, firstMatchFrom, highlightTerms, matchSessionRow, matchTreeRow, parseSearchQuery, stepMatch } from "../data/search.ts";
-import { findSessionIndex } from "../data/sessions.ts";
+import { findSessionIndex, sortSessions } from "../data/sessions.ts";
 import { applyTreeFold, defaultFolded, filterTreeRows, nearestListedIndex } from "../data/tree-fold.ts";
 import type {
 	ActionId,
@@ -482,7 +482,7 @@ export class LazyPanel implements Component, Focusable {
 		const keep = this.locateSessionFile;
 		this.locateSessionFile = undefined;
 		if (await this.listSessions(keep)) {
-			const archived = keep && [...this.state.archivedFiles].some((f) => sessionFileKey(f) === sessionFileKey(keep));
+			const archived = keep && [...this.state.archivedFiles].some((f) => sameSessionFile(f, keep));
 			this.setStatus(archived ? t("status.currentSessionArchived", { hint: this.archiveOpenHint() }) : undefined);
 			await this.loadSelectedSession();
 		}
@@ -526,7 +526,10 @@ export class LazyPanel implements Component, Focusable {
 
 	/** After the list changed: reload TREE + CONTENT when another session ended up under the cursor. */
 	private async followSessionsCursor(): Promise<void> {
-		if (this.sessions[this.state.cursor.sessions]?.file !== this.loadedSessionFile) await this.loadSelectedSession();
+		const selected = this.sessions[this.state.cursor.sessions]?.file;
+		if (!sameSessionFile(selected, this.loadedSessionFile) && (selected !== undefined || this.loadedSessionFile !== undefined)) {
+			await this.loadSelectedSession();
+		}
 	}
 
 	/** Reload tree and content for the session under the cursor. */
@@ -551,7 +554,7 @@ export class LazyPanel implements Component, Focusable {
 			]);
 			if (this.disposed) return;
 			// Ignore stale results if the cursor moved meanwhile.
-			if (this.sessions[this.state.cursor.sessions]?.file !== file) return;
+			if (!sameSessionFile(this.sessions[this.state.cursor.sessions]?.file, file)) return;
 			// 换了会话：旁支折叠、活动分支展开（活动分支上的行因此一定可见）。
 			this.setTree(tree, defaultFolded(tree));
 			this.contentViewport.setBlocks(content, undefined);
@@ -563,7 +566,7 @@ export class LazyPanel implements Component, Focusable {
 			// 树光标落在活动叶子上，右侧内容同步滚到并高亮这条消息。
 			await this.syncContentToTree();
 		} catch (err) {
-			if (this.disposed || this.sessions[this.state.cursor.sessions]?.file !== file) return;
+			if (this.disposed || !sameSessionFile(this.sessions[this.state.cursor.sessions]?.file, file)) return;
 			this.setTree([], new Set());
 			this.contentViewport.setBlocks([], undefined);
 			this.contentViewport.highlight(undefined);
@@ -625,7 +628,7 @@ export class LazyPanel implements Component, Focusable {
 				const content = await this.o.data.loadContent(file, wantLeaf);
 				if (this.disposed) return;
 				// 光标又动了 / 会话换了：丢弃这次结果。
-				if (this.treeView.cursorRow()?.entryId !== node.entryId || this.loadedSessionFile !== file) return;
+				if (this.treeView.cursorRow()?.entryId !== node.entryId || !sameSessionFile(this.loadedSessionFile, file)) return;
 				this.contentViewport.setBlocks(content, wantLeaf);
 			} catch (err) {
 				this.setStatus(t("status.loadBranchFailed", { error: (err as Error).message }), "error");
@@ -1227,7 +1230,7 @@ export class LazyPanel implements Component, Focusable {
 				openRenameInput(this.flowHost);
 				return;
 			case "session-sort":
-				void this.cycleSort();
+				this.cycleSort();
 				return;
 			case "session-info":
 				void openSessionInfo(this.flowHost);
@@ -1773,7 +1776,7 @@ export class LazyPanel implements Component, Focusable {
 	private async reloadTree(file: string, entryId: string): Promise<void> {
 		try {
 			const tree = await this.o.data.loadTree(file, this.state.treeFilter);
-			if (this.disposed || this.loadedSessionFile !== file) return;
+			if (this.disposed || !sameSessionFile(this.loadedSessionFile, file)) return;
 			// 同一个会话：保留折叠状态（不再是段头的 id 会被 applyTreeFold 忽略）。
 			this.setTree(tree, this.state.treeFolded);
 			this.treeView.keepCursorOn(entryId);
@@ -1791,7 +1794,7 @@ export class LazyPanel implements Component, Focusable {
 	 * `all` filter lists the new entry), otherwise follow the sessions cursor.
 	 */
 	private async refreshSession(file: string): Promise<void> {
-		if (file === this.loadedSessionFile) {
+		if (sameSessionFile(file, this.loadedSessionFile)) {
 			const entryId = this.treeView.cursorRow()?.entryId;
 			if (entryId) await this.reloadTree(file, entryId);
 		} else {
@@ -2056,7 +2059,7 @@ export class LazyPanel implements Component, Focusable {
 		this.pendingTreeFilter = request;
 		try {
 			const tree = await this.o.data.loadTree(file, filter);
-			if (this.disposed || this.loadedSessionFile !== file || this.pendingTreeFilter !== request) return;
+			if (this.disposed || !sameSessionFile(this.loadedSessionFile, file) || this.pendingTreeFilter !== request) return;
 			const previousRows = this.treeView.rows;
 			const keep = this.treeDialog.isOpen ? this.treeDialog.selectedRow?.entryId : this.treeView.cursorRow()?.entryId;
 			// 加载成功才改状态，避免失败后标题与实际列表不一致。两个视图始终共用这一份过滤。
@@ -2073,7 +2076,7 @@ export class LazyPanel implements Component, Focusable {
 			}
 			this.o.requestRender();
 		} catch (err) {
-			if (this.disposed || this.loadedSessionFile !== file || this.pendingTreeFilter !== request) return;
+			if (this.disposed || !sameSessionFile(this.loadedSessionFile, file) || this.pendingTreeFilter !== request) return;
 			this.setStatus(t("status.reloadTreeFailed", { error: (err as Error).message }), "error");
 		} finally {
 			if (this.pendingTreeFilter === request) this.pendingTreeFilter = undefined;
@@ -2242,13 +2245,19 @@ export class LazyPanel implements Component, Focusable {
 	}
 
 	/** s: the next sort order (recent → created → title → threaded → …); the cursor follows its session. */
-	private async cycleSort(): Promise<void> {
+	private cycleSort(): void {
 		const i = SESSION_SORT_MODES.indexOf(this.state.sort);
 		const next = SESSION_SORT_MODES[(i + 1) % SESSION_SORT_MODES.length]!;
 		this.state.sort = next;
 		const keep = this.sessions[this.state.cursor.sessions]?.file;
-		if (await this.listSessions(keep)) this.setStatus(t("status.sort", { sort: t(`sort.${next}`) }));
-		await this.followSessionsCursor();
+		// 直接对当前已加载的列表在内存里重排，不重扫磁盘上的会话文件；光标和搜索匹配同步跟上。
+		this.sessions = sortSessions(this.sessions, next, this.state.pinnedFiles);
+		const idx = findSessionIndex(this.sessions, keep);
+		this.state.cursor.sessions = idx >= 0 ? idx : clamp(this.state.cursor.sessions, 0, Math.max(0, this.sessions.length - 1));
+		this.state.listScroll.sessions = null;
+		this.refreshSearch("sessions");
+		this.setStatus(t("status.sort", { sort: t(`sort.${next}`) }));
+		this.o.requestRender();
 	}
 
 	/** The read-only Session Info box (i): `onCopy` gets its text on y, Esc / q close it. */
@@ -2492,7 +2501,7 @@ export class LazyPanel implements Component, Focusable {
 
 	private emptyMessage(selected: SessionRow | undefined): string {
 		if (!selected) return t("pane.selectSession");
-		if (this.loadedSessionFile !== selected.file) return t("pane.loading");
+		if (!sameSessionFile(this.loadedSessionFile, selected.file)) return t("pane.loading");
 		return t("pane.nothingToShow");
 	}
 
