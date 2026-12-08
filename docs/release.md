@@ -79,4 +79,4 @@ GH_TOKEN=$(gh auth token) node scripts/build-changelog.mjs vX.Y.Z
 ## 限制
 
 - 用 `pi install git:github.com/JessieChan0730/pi-lazy-panel` 装的用户看不到更新说明：仓库里没有 `CHANGELOG.md`。npm 安装（`pi install npm:pi-lazy-panel`）不受影响。
-- pi 的 `/changelog` 命令只显示 pi 自己的 changelog，不显示插件的；插件的更新说明只在更新后的首次启动出现一次，之后请看 GitHub Releases。
+- pi 的 `/changelog` 命令只显示 pi 自己的 changelog，不显示插件的；插件的更新说明在 pi 里只在更新后的首次启动出现一次，之后可以在面板里按 `@` 切到 `pi-lazy-panel` 标签（npm 安装版）或去 GitHub Releases 查看。
