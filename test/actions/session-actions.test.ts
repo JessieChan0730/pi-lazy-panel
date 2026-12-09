@@ -11,33 +11,37 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, CredentialSynchronizationError } from "@earendil-works/pi-coding-agent";
+import type { CommandSpec } from "../../src/actions/external-command.ts";
 import {
 	cloneSession,
-	type CommandSpec,
 	type CompactContext,
 	compactSession,
 	CURRENT_SESSION_DELETE_ERROR,
-	defaultExportName,
 	deleteSession,
-	exportSession,
-	exportTarget,
 	type ForkContext,
 	forkSession,
-	GH_NOT_INSTALLED,
-	GH_NOT_LOGGED_IN,
-	type ImportContext,
-	importProblem,
-	importSession,
 	type NewSessionContext,
 	newSession,
-	RADIUS_NOT_AUTHENTICATED,
-	radiusAuthenticated,
 	renameSession,
 	resumeSession,
+} from "../../src/actions/session-actions.ts";
+import {
+	GH_NOT_INSTALLED,
+	GH_NOT_LOGGED_IN,
+	RADIUS_NOT_AUTHENTICATED,
+	radiusAuthenticated,
 	shareBearerToken,
 	shareSession,
 	shareViewerUrl,
-} from "../../src/actions/session-actions.ts";
+} from "../../src/actions/share-actions.ts";
+import {
+	defaultExportName,
+	exportSession,
+	exportTarget,
+	type ImportContext,
+	importProblem,
+	importSession,
+} from "../../src/actions/transfer-actions.ts";
 import { type RestoreContext, restoreNode } from "../../src/actions/tree-actions.ts";
 import { checkRadiusApiKey, loginRadius, logoutRadius } from "../../src/actions/radius-auth.ts";
 import { EXTENSION_ID, SPINNER_FRAMES } from "../../src/constants.ts";
