@@ -4335,7 +4335,7 @@ test("r / o / y / c / e / S refuse while several sessions are selected", async (
 	h.panel.dispose();
 });
 
-test("@ opens pi's changelog in a big box: j/k/arrows scroll, G / g jump, Esc / q / @ close", async () => {
+test("@ opens pi's changelog in a big box: j/k/arrows scroll, d/u page, G / g jump, Esc / q / @ close", async () => {
 	const md = Array.from({ length: 60 }, (_, i) => `line ${i + 1}`).join("\n\n");
 	let loads = 0;
 	const panel = new LazyPanel({
@@ -4375,6 +4375,8 @@ test("@ opens pi's changelog in a big box: j/k/arrows scroll, G / g jump, Esc / 
 	assert.ok(dlg.title.includes("Esc/q close"), dlg.title);
 	assert.ok(dlg.body.some((l) => l.includes("line 1 ")), dlg.body.join("\n"));
 	assert.ok(lines.at(-1)!.includes("j/k scroll"), lines.at(-1));
+	assert.ok(lines.at(-1)!.includes("d/u page"), lines.at(-1));
+	assert.equal(lines.at(-1)!.includes("ctrl+d/u"), false);
 	for (const l of panel.render(100)) assert.equal(visibleWidth(l), 100);
 
 	panel.handleInput("j");
@@ -4387,6 +4389,21 @@ test("@ opens pi's changelog in a big box: j/k/arrows scroll, G / g jump, Esc / 
 	assert.ok(dialogAt(text(), "What's New")!.body.some((l) => l.includes("line 60")));
 	panel.handleInput("g");
 	assert.ok(dialogAt(text(), "What's New")!.title.includes("1-"));
+	// 单键与原有 Ctrl / PageUp / PageDown 都按同样的半页步长滚动，不漏到外层动作。
+	const topTitle = dialogAt(text(), "What's New")!.title;
+	const range = topTitle.match(/1-(\d+)\//);
+	assert.ok(range, topTitle);
+	const half = Math.max(1, Math.floor(Number(range[1]) / 2));
+	for (const [down, up] of [["d", "u"], ["\x04", "\x15"], ["\x1b[6~", "\x1b[5~"]]) {
+		panel.handleInput(down!);
+		assert.ok(dialogAt(text(), "What's New")!.title.includes(`${half + 1}-`));
+		assert.equal(panel.state.mode, "changelog");
+		assert.equal(panel.state.focus, "sessions");
+		panel.handleInput(up!);
+		assert.equal(dialogAt(text(), "What's New")!.title, topTitle);
+	}
+	panel.handleInput("u");
+	assert.equal(dialogAt(text(), "What's New")!.title, topTitle, "paging up at the top is clamped");
 	// pane keys do not leak through
 	panel.handleInput("l");
 	assert.equal(panel.state.focus, "sessions");
