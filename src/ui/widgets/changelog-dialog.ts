@@ -8,13 +8,13 @@
  *   │ 1.6.0 - 2026-11-20                                        │
  *   │ ...                                                       │
  *   └───────────────────────────────────────────────────────────┘
- *    CHANGELOG │ Tab/←→ switch  j/k scroll  ctrl+d/u page  g/G top/bottom  Esc/q close
+ *    CHANGELOG │ Tab/←→ switch  j/k scroll  d/u page  g/G top/bottom  Esc/q close
  *
  * The markdown is rendered with pi-tui's `Markdown` (CLAUDE.md rule 8) once per
  * (source, width) and cached; the box takes the whole terminal but a 2-column /
  * 1-row margin, like the tree dialog. `Tab` / `Shift+Tab` / `←` / `→` / `h` / `l`
  * (and clicking a tab) switch between `pi` and `pi-lazy-panel`; `j` `k` `↑` `↓`
- * scroll a line, `ctrl+d` / `ctrl+u` / PageDown / PageUp half a page, `g` / `G`
+ * scroll a line, `d` / `u` (also `ctrl+d` / `ctrl+u` / PageDown / PageUp) half a page, `g` / `G`
  * jump to the top / bottom, Esc / `q` close (the panel also closes it on its own
  * `@` key). Every other key is swallowed. Loading the files is the panel's job
  * (data/changelog.ts).
@@ -51,7 +51,7 @@ export function changelogHints(): KeyHint[] {
 	return [
 		["Tab/←→", t("hint.switchTab")],
 		["j/k", t("hint.scroll")],
-		["ctrl+d/u", t("hint.page")],
+		["d/u", t("hint.page")],
 		["g/G", t("hint.topBottom")],
 		[DIALOG_CLOSE_KEYS, t("hint.close")],
 	];
@@ -184,8 +184,8 @@ export class ChangelogDialog {
 		const half = Math.max(1, Math.floor(this.visible / 2));
 		if (matchesKeyId(data, "j") || matchesKeyId(data, "down")) this.scrollBy(1);
 		else if (matchesKeyId(data, "k") || matchesKeyId(data, "up")) this.scrollBy(-1);
-		else if (matchesKeyId(data, "ctrl+d") || matchesKeyId(data, "pagedown")) this.scrollBy(half);
-		else if (matchesKeyId(data, "ctrl+u") || matchesKeyId(data, "pageup")) this.scrollBy(-half);
+		else if (matchesKeyId(data, "d") || matchesKeyId(data, "ctrl+d") || matchesKeyId(data, "pagedown")) this.scrollBy(half);
+		else if (matchesKeyId(data, "u") || matchesKeyId(data, "ctrl+u") || matchesKeyId(data, "pageup")) this.scrollBy(-half);
 		else if (matchesKeyId(data, "g")) this.scrolls[this.source] = 0;
 		else if (matchesKeyId(data, "shift+g")) this.scrolls[this.source] = Number.MAX_SAFE_INTEGER;
 		// 其他按键一律吞掉；越界的滚动位置在 render 时夹回来。
