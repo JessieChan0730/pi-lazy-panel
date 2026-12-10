@@ -12,7 +12,8 @@
  */
 
 import { t } from "../../i18n/index.ts";
-import { findSessionIndex, sessionTitle } from "../../data/sessions.ts";
+import { sessionTitle } from "../../data/sessions.ts";
+import { sameSessionFile } from "../../utils/session-file-key.ts";
 import type {
 	ContextUsageInfo,
 	DeleteMethod,
@@ -109,7 +110,7 @@ export function confirmDeleteSession(host: FlowHost): void {
 		return;
 	}
 	// 和 pi 内置 /resume 一样：当前打开的会话不能删；这里弹一个警告框告诉用户为什么。
-	if (findSessionIndex([row], host.currentSessionFile) === 0) {
+	if (sameSessionFile(row.file, host.currentSessionFile)) {
 		openCannotDeleteAlert(host, row);
 		return;
 	}
@@ -137,10 +138,10 @@ function confirmDeleteSelected(host: FlowHost): void {
 		return;
 	}
 	const rows = host.sessionRows().filter((r) => host.state.selectedSessionFiles.has(r.file));
-	const targets = rows.filter((r) => findSessionIndex([r], host.currentSessionFile) !== 0);
+	const targets = rows.filter((r) => !sameSessionFile(r.file, host.currentSessionFile));
 	if (targets.length === 0) {
 		// 选中的全是（其实只可能有一个）当前打开的会话：弹警告框，什么都不删。
-		const active = rows.find((r) => findSessionIndex([r], host.currentSessionFile) === 0);
+		const active = rows.find((r) => sameSessionFile(r.file, host.currentSessionFile));
 		openCannotDeleteAlert(host, active);
 		return;
 	}

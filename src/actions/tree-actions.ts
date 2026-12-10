@@ -131,8 +131,12 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message: string): Promi
  * Resolves to `false` when the entry has no text to copy (like /tree's
  * "Selected entry has no text to copy").
  */
-export async function copyNodeText(sessionFile: string, entryId: string): Promise<boolean> {
-	const text = loadNodeText(sessionFile, entryId);
+export async function copyNodeText(
+	sessionFile: string,
+	entryId: string,
+	reader?: Pick<ExtensionCommandContext["sessionManager"], "getEntry">,
+): Promise<boolean> {
+	const text = loadNodeText(sessionFile, entryId, reader);
 	if (!text) return false;
 	await copyToClipboard(text);
 	return true;

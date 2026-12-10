@@ -800,6 +800,42 @@ test("ContentViewport: the layout cache follows the UI language (and a save no l
 	assert.notEqual(view.layoutFor(40, 9), zh, "switching back re-lays out too");
 });
 
+test("ContentViewport: switching highlight patches only the target header and keeps body lines and search cache warm", () => {
+	const state = createInitialState();
+	const view = new ContentViewport({ theme: plainTheme as never, state, onChange: () => {} });
+	view.setBlocks(
+		[
+			{ entryId: "e0", role: "user", timestamp: 0, markdown: "alpha line" },
+			{ entryId: "e1", role: "assistant", timestamp: 0, markdown: "beta line" },
+		],
+		undefined,
+	);
+	const none = view.layoutFor(40, 9);
+	const hits = view.matches("line");
+	assert.equal(hits.length, 2);
+
+	view.highlight("e0");
+	const hl0 = view.layout();
+	assert.equal(hl0.starts, none.starts, "incremental highlight reuses the base starts map");
+	assert.equal(hl0.searchable, none.searchable, "incremental highlight reuses the base searchable flags");
+	assert.ok(stripTerminalSequences(hl0.lines[none.starts.get("e0")!]!).startsWith("›"));
+	assert.ok(!stripTerminalSequences(hl0.lines[none.starts.get("e1")!]!).startsWith("›"));
+	assert.equal(view.matches("line"), hits, "search cache stays warm across highlight switches");
+
+	view.highlight("e1");
+	const hl1 = view.layout();
+	assert.equal(hl1.starts, none.starts, "switching to another block still reuses base layout");
+	assert.ok(!stripTerminalSequences(hl1.lines[none.starts.get("e0")!]!).startsWith("›"));
+	assert.ok(stripTerminalSequences(hl1.lines[none.starts.get("e1")!]!).startsWith("›"));
+	assert.equal(view.matches("line"), hits, "search cache still warm");
+
+	// invalidate() (e.g. theme change) drops base, view and search caches
+	view.invalidate();
+	const rebuilt = view.layout();
+	assert.notEqual(rebuilt.starts, none.starts, "invalidate rebuilds the base layout");
+	assert.notEqual(view.matches("line"), hits, "invalidate also drops the search cache");
+});
+
 test("TreeView: folds hide descendants; reveal, keepCursorOn and toggleFold; the dialog search suspends the folds", () => {
 	const state = createInitialState();
 	const view = new TreeView(state);

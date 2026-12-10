@@ -25,7 +25,7 @@ import { randomUUID } from "node:crypto";
 import { accessSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, parse, resolve } from "node:path";
+import { basename, dirname, join, parse } from "node:path";
 import {
 	copyToClipboard,
 	CURRENT_SESSION_VERSION,
@@ -34,11 +34,12 @@ import {
 	SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { EXTENSION_ID, RADIUS_GATEWAY, SPINNER_FRAMES, SPINNER_INTERVAL_MS } from "../constants.ts";
-import { loadLastReply } from "../data/content.ts";
+import { type BranchSessionReader, loadLastReply } from "../data/content.ts";
 import { RADIUS_PROVIDER_ID } from "./radius-auth.ts";
 import { t } from "../i18n/index.ts";
 import type { DeleteMethod, EnterOutcome, ExportFormat, ExportProblem, ExportTarget, ImportProblem, SessionShareDestination, ShareResult } from "../types.ts";
 import { resolveUserPath, stripQuotes } from "../utils/paths.ts";
+import { sameSessionFile } from "../utils/session-file-key.ts";
 
 /** The slice of the command context `resumeSession` needs (tests pass plain objects). */
 export type ResumeContext = Pick<ExtensionCommandContext, "sessionManager" | "switchSession">;
@@ -49,10 +50,9 @@ export type SwitchOptions = NonNullable<Parameters<ExtensionCommandContext["swit
 /** The slice of the command context the file-level actions (delete / rename) need. */
 export type SessionContext = Pick<ExtensionCommandContext, "sessionManager">;
 
-/** Is `sessionFile` the session pi currently has open? (Same rule as labelling: compare resolved paths.) */
+/** Is `sessionFile` the session pi currently has open? (Same rule as labelling: compare normalized paths.) */
 export function isCurrentSession(ctx: SessionContext, sessionFile: string): boolean {
-	const current = ctx.sessionManager.getSessionFile();
-	return current !== undefined && resolve(current) === resolve(sessionFile);
+	return sameSessionFile(ctx.sessionManager.getSessionFile(), sessionFile);
 }
 
 /**
@@ -250,8 +250,8 @@ function checkForkable(manager: Pick<SessionManager, "getEntry">, sessionFile: s
  * Copy the last assistant reply of `sessionFile` to the clipboard (what `/copy` does).
  * Returns `false` when the branch has no assistant reply yet.
  */
-export async function copyLastReply(sessionFile: string): Promise<boolean> {
-	const text = await loadLastReply(sessionFile);
+export async function copyLastReply(sessionFile: string, reader?: BranchSessionReader): Promise<boolean> {
+	const text = await loadLastReply(sessionFile, reader);
 	if (!text) return false;
 	await copyToClipboard(text);
 	return true;
@@ -445,7 +445,7 @@ export function exportTarget(cwd: string, sessionFile: string, format: ExportFor
  * 目录不存在不算问题，导出时会建。Windows 上 W_OK 只看只读属性，不会误报。
  */
 function exportProblem(sessionFile: string, path: string): ExportProblem | undefined {
-	if (resolve(path) === resolve(sessionFile)) return "session-file";
+	if (sameSessionFile(path, sessionFile)) return "session-file";
 	let ancestor = dirname(path);
 	while (!existsSync(ancestor)) {
 		const parent = dirname(ancestor);
@@ -491,7 +491,7 @@ export async function exportSession(
 	commands: ExternalCommands = {},
 ): Promise<string> {
 	if (!existsSync(sessionFile)) throw new Error(`session file not found: ${sessionFile}`);
-	if (resolve(outputPath) === resolve(sessionFile)) throw new Error("refusing to overwrite the session file itself");
+	if (sameSessionFile(outputPath, sessionFile)) throw new Error("refusing to overwrite the session file itself");
 	if (isDirectory(outputPath)) throw new Error(`is a directory: ${outputPath}`);
 	mkdirSync(dirname(outputPath), { recursive: true });
 	if (format === "jsonl") {
@@ -603,7 +603,7 @@ export async function importSession(ctx: ImportContext, input: string): Promise<
 	const sessionDir = ctx.sessionManager.getSessionDir();
 	mkdirSync(sessionDir, { recursive: true });
 	let destination = join(sessionDir, basename(source));
-	const alreadyStored = resolve(destination) === source;
+	const alreadyStored = sameSessionFile(destination, source);
 	if (!alreadyStored) {
 		const { name, ext } = parse(destination);
 		for (let suffix = 1; existsSync(destination); suffix++) destination = join(sessionDir, `${name}-${suffix}${ext}`);

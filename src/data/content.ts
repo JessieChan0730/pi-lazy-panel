@@ -6,18 +6,22 @@
  * messages so they can be rendered in separate boxes.
  */
 
-import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { type ExtensionCommandContext, SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ContentBlock, ForkPoint, SessionInfo } from "../types.ts";
 import { normalizeNewlines, singleLine } from "../utils/format.ts";
+
+export type BranchSessionReader = Pick<ExtensionCommandContext["sessionManager"], "getBranch" | "getEntries" | "getLeafId">;
 
 export interface LoadContentOptions {
 	sessionFile: string;
 	/** If set, show the branch that ends at this entry instead of the active leaf. */
 	leafEntryId?: string;
+	/** Already-opened session manager (live or cached), avoiding a redundant disk read. */
+	manager?: BranchSessionReader;
 }
 
 export async function loadContent(options: LoadContentOptions): Promise<ContentBlock[]> {
-	const manager = SessionManager.open(options.sessionFile);
+	const manager = options.manager ?? SessionManager.open(options.sessionFile);
 	const branch = manager.getBranch(options.leafEntryId ?? resolveContentLeaf(manager));
 	const blocks: ContentBlock[] = [];
 	for (const entry of branch) {
@@ -68,8 +72,11 @@ function isConversation(entry: SessionEntry): boolean {
  * 照搬 pi 内置 /fork 的 `getUserMessagesForForking`：遍历所有条目（不限活动分支），
  * 只取有文字的 user 消息（只有图片的不列），文本压成一行给选择器显示（选择器再按宽度截断）。
  */
-export async function loadForkPoints(sessionFile: string): Promise<ForkPoint[]> {
-	const manager = SessionManager.open(sessionFile);
+export async function loadForkPoints(
+	sessionFile: string,
+	reader?: Pick<ExtensionCommandContext["sessionManager"], "getEntries">,
+): Promise<ForkPoint[]> {
+	const manager = reader ?? SessionManager.open(sessionFile);
 	const points: ForkPoint[] = [];
 	for (const entry of manager.getEntries()) {
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
@@ -87,8 +94,8 @@ export async function loadForkPoints(sessionFile: string): Promise<ForkPoint[]> 
  * 又没有文字的回复跳过，继续往前找上一条真正的回答；正常结束（stopReason 为 stop）的回复
  * 即使没有文字也算最后一条，不再往前找。取到的回复只拼 text 片段（不含思考过程和工具调用）。
  */
-export async function loadLastReply(sessionFile: string): Promise<string | undefined> {
-	const manager = SessionManager.open(sessionFile);
+export async function loadLastReply(sessionFile: string, reader?: BranchSessionReader): Promise<string | undefined> {
+	const manager = reader ?? SessionManager.open(sessionFile);
 	const branch = manager.getBranch(resolveContentLeaf(manager));
 	for (let i = branch.length - 1; i >= 0; i--) {
 		const entry = branch[i]!;
@@ -139,11 +146,13 @@ function summarizeArgs(args: Record<string, unknown> | undefined): string {
 	return ` ${line.length > 60 ? `${line.slice(0, 60)}…` : line}`;
 }
 
+export type InfoSessionReader = Pick<ExtensionCommandContext["sessionManager"], "getHeader" | "getEntries" | "getSessionId" | "getSessionName">;
+
 /** Gather the data shown by the Session Info dialog (mirrors /session). */
-export async function loadSessionInfo(sessionFile: string): Promise<SessionInfo | undefined> {
-	let manager: SessionManager;
+export async function loadSessionInfo(sessionFile: string, reader?: InfoSessionReader): Promise<SessionInfo | undefined> {
+	let manager: InfoSessionReader;
 	try {
-		manager = SessionManager.open(sessionFile);
+		manager = reader ?? SessionManager.open(sessionFile);
 	} catch {
 		return undefined;
 	}
