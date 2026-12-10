@@ -62,11 +62,16 @@ src/
 ├── types.ts                  # 共享类型（只放类型，禁止运行时代码）
 ├── constants.ts              # 常量：扩展 id、命令名、pi 级快捷键默认值（DEFAULT_OPEN_SHORTCUT = alt+l）、布局比例、面板 id、排序循环顺序（SESSION_SORT_MODES）、键位 scope（KEY_SCOPES = global + 面板 + tree-dialog）、两套转圈帧（SPINNER_FRAMES 旋转方块给 footer / changelog 加载，RUNNING_FRAMES 点阵给运行中标记）
 ├── ui/                       # 渲染层：pi-tui Component。不做 I/O，不调用 pi 会话 API
-│   ├── app.ts                # 根组件 LazyPanel，只做协调：加载光标下的会话、TREE 光标驱动 CONTENT 高亮、/ 搜索的编排（原位置、实时跳转、n/N、折叠展开）、树对话框、鼠标、render。overlays 一张表决定按键归谁 / footer 提示 / 鼠标屏蔽 / 叠加顺序（新增弹窗只加一项）；dispatch 对 ActionId 做了穷尽检查（新增动作漏了分发 tsc 会报错）
+│   ├── app.ts                # 根组件 LazyPanel，只做协调：加载光标下的会话、TREE 光标驱动 CONTENT 高亮、焦点/滚轮/鼠标路由、overlays 层叠与 render。overlays 一张表决定按键归谁 / footer 提示 / 鼠标屏蔽 / 叠加顺序（新增弹窗只加一项）；dispatch 对 ActionId 做了穷尽检查（新增动作漏了分发 tsc 会报错）
 │   ├── state.ts              # PanelState + createInitialState：全部可变 UI 状态（焦点、光标、搜索、多选、置顶、折叠……）
 │   ├── ports.ts              # DataSource / ActionSource：面板对外的两个注入端口（只读数据、副作用），入口接真实实现、测试传内存桩
 │   ├── content-viewport.ts   # ContentViewport：CONTENT 的消息块、排版缓存、滚动（含 zz 越界居中，下一次普通滚动收回）、高亮、正文行的 / 匹配缓存；滚动位置和高亮仍放在 PanelState
 │   ├── tree-view.ts          # TreeView：TREE 的整棵树 / 折叠后的可见行 / 大纲前缀，以及 reveal（展开藏住某行的段）、keepCursorOn、z 折叠、树对话框搜索期间暂停折叠；折叠集合和光标仍放在 PanelState
+│   ├── search-controller.ts  # SearchController：三个面板各自的 `/` 实时搜索、进入/取消位置恢复、n/N 回绕跳转、TREE 命中自动展开折叠段以及 SearchView 视图生成
+│   ├── tree-dialog-controller.ts    # TreeDialogController：`a` 打开的完整树对话框协调器，管理实时搜索与折叠暂停/恢复、`tree-dialog` scope 键位分发与鼠标交互
+│   ├── archive-dialog-controller.ts # ArchiveDialogController：`X` 归档管理弹窗协调器，管理跨目录归档加载、项目筛选菜单、搜索多键序列与鼠标交互
+│   ├── changelog-controller.ts      # ChangelogController：`@` Changelog 弹窗协调器，管理按来源缓存、并发请求去重、加载转圈与主题失效清理
+│   ├── help-controller.ts    # HelpController：`?` 帮助弹窗协调器，管理光标与滚动夹取、命中区域、Enter/双击执行命令与 footer 提示
 │   ├── key-sequencer.ts      # KeySequencer：多键序列（gg）的前缀缓冲 + 超时，面板和树对话框共用
 │   ├── frame.ts              # 纯函数：画边框（FRAME_DIVIDER 哨兵行画 ├──┤）、左右拼列、按可见宽度补齐/截断、居中叠加弹窗（overlayCentered）、弹窗宽度（dialogWidth）
 │   ├── mouse.ts              # 纯函数：verticalSplit / panelGeometry（面板列/行切分）、listVisibleRows（每个列表可见行数）、hitTest（单元格 (x,y) → 面板 + 列表行号，吃 render 用的首行偏移，SESSIONS 每行 2 行、TREE 每行 1 行）。render 和鼠标共用，保证画的位置=点的位置
@@ -78,8 +83,12 @@ src/
 │   ├── tree-outline.ts       # 纯函数：TREE 面板的折叠大纲前缀（treeOutline）：段头画 ▸/▾、没有后代的旁支画 ─，段内每层缩进 2 列、最多 4 层、更深的以 … 代替；三角直接占段头行首两列、不预留空列（lazygit 文件树的画法），线性对话完全不缩进
 │   ├── flows/                # 弹窗流程：每个命令从按键到 action 的整条路径（检查 → 弹输入框 / 菜单 → 调 action → footer 报结果）。顶级函数、第一个参数是 FlowHost；流程的目标由弹窗回调的闭包带着，不存任何状态
 │   │   ├── host.ts           # FlowHost：flows 对面板的全部依赖（LazyPanel 用私有对象实现）；flows 不 import app.ts，测试用假 host
-│   │   ├── session-flows.ts  # SESSIONS：Enter / d（单个、批量，拒删当前会话）/ p / r / n / c / o / y / Y / e / I / S / i
-│   │   └── tree-flows.ts     # TREE 和树对话框：y 复制、T 打标签、Enter 恢复（Summarize branch? 菜单 + 自定义摘要指令）
+│   │   ├── session-flows.ts  # SESSIONS 核心流程：Enter / d（单个、批量，拒删当前会话）/ r / n / c / o / y / Y / i / u 及通用多选拒绝守卫
+│   │   ├── transfer-flows.ts # 导出 / 导入流程：e（格式菜单 → 输出路径 → 覆盖确认）与 I（JSONL 路径校验 → 确认导入）
+│   │   ├── share-flows.ts    # 分享流程：S（目的地菜单、Radius 账号/登出、内置 `/login radius` 浏览器/设备码/API Key 登录引导、上传与链接复制）
+│   │   ├── archive-flows.ts  # 置顶与归档流程：p / x 与归档框内恢复 / 删除
+│   │   ├── settings-flows.ts # 设置页流程：读取、编辑、恢复默认、重载、脏退出确认
+│   │   └── tree-flows.ts     # TREE 和树对话框：y 复制、T 打标签、f 过滤菜单、Enter 恢复（Summarize branch? 菜单 + 自定义摘要指令）
 │   ├── panes/
 │   │   ├── sessions-pane.ts  # 左上 SESSIONS 面板（search prop：命中行高亮、标题计数；runningFrame prop：当前会话的 (current) 换成 pi 原生的点阵转圈（accent）+ running（muted），窄面板只留转圈）
 │   │   ├── tree-pane.ts      # 左下 TREE 面板：折叠大纲（前缀来自 tree-outline.ts，可见行由 tree-view.ts 用 applyTreeFold 算好）；renderTreeRow（光标 › + 已配色的前缀 + 活动路径 • + [label] + 时间 + role + 正文，可选的搜索高亮）和树对话框共用
@@ -107,7 +116,10 @@ src/
 │       ├── changelog-dialog.ts     # @ 查看 pi 的 changelog：几乎占满终端的弹窗，pi-tui Markdown 按宽度缓存，j/k/方向键/ctrl+d/u/g/G 滚动，Esc / q 关闭（再按 @ 由 app.ts 关闭）
 │       └── session-info-dialog.ts  # i 会话信息弹窗：一行一个字段（Name / Model / Messages / Tokens / Cost / Created / Updated / Path / ID），y 把 sessionInfoText 交给面板复制，Esc / q 关闭
 ├── actions/                  # 副作用层：每个函数包装一个 pi 命令/API，不弹窗，由调用方先确认
-│   ├── session-actions.ts    # resume / delete（先 trash 再 unlink，当前会话拒绝）/ rename / new / fork / clone / copy-reply / copyText；export（HTML 调正在运行的 pi 的 `pi --export`，JSONL 照搬 pi 的活动分支导出）/ import（复制进会话目录再 switchSession）；路径预检 exportTarget().problem / importProblem（只读不写，返回代码，文案由 flows 翻译，给输入框的 validate 用）/ share（目的地由 S 菜单传入：Auto 优先 Gist、其次 Radius；Radius 走 `/v1/artifacts`，Gist 走 `gh gist create --public=false`）/ radiusAuthenticated（分享前查 Radius 凭据）。外部命令用 CommandSpec 注入，测试传 node 假脚本
+│   ├── external-command.ts   # 外部命令执行器（CommandSpec / ExternalCommands / runCommand / runningPi / firstLine），供导出（pi --export）与分享（gh gist）共用，测试传 node 假脚本
+│   ├── session-actions.ts    # 核心会话动作：resume / delete（先 trash 再 unlink，当前会话拒绝）/ rename / new / fork / clone / compact / copy-reply / copyText
+│   ├── transfer-actions.ts   # 导出 / 导入动作：export（HTML 调正在运行的 pi 的 `pi --export`，JSONL 照搬 pi 的活动分支导出）/ import（复制进会话目录再 switchSession）；路径预检 exportTarget().problem / importProblem（只读不写，返回代码，文案由 flows 翻译，给输入框的 validate 用）
+│   ├── share-actions.ts      # 分享动作：share（目的地由 S 菜单传入：Auto 优先 Gist、其次 Radius；Radius 走 `/v1/artifacts`，Gist 走 `gh gist create --public=false`）/ radiusAuthenticated（分享前查 Radius 凭据）
 │   ├── radius-auth.ts        # Radius 登录 / 退出：用同一个 auth.json 新建 ModelRuntime，走 pi-ai 的 `/login radius` OAuth / API key 流程，`logout` 删除本地凭据；另含 openExternalUrl。扩展没有 /login API，凭据落盘后运行中的 modelRegistry 按文件版本自动读到
 │   └── tree-actions.ts       # restore / label / copy（已完成；restore 把 No summary / Summarize / custom prompt 透传给 navigateTree）
 ├── data/                     # 数据层：只读适配 pi 的 SessionManager，产出纯数据行，无 UI

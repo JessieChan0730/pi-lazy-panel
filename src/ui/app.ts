@@ -13,40 +13,38 @@
  *   │ NORMAL │ / Search  ? Help ...     │   <- footer, or the search bar in search mode
  *
  * The panel coordinates; the parts it delegates to live next to it:
- *   - ./state.ts            all mutable UI state (`PanelState`)
- *   - ./ports.ts            the injected `DataSource` / `ActionSource`: this layer does no I/O
- *   - ./flows/              every command that opens a prompt / menu or calls an action (Enter, d, r, e, T, …)
- *   - ./tree-view.ts        TREE rows, folds and outline
- *   - ./content-viewport.ts CONTENT blocks, layout, scrolling (zz) and line matches
- *   - ./key-sequencer.ts    multi-key sequences such as `gg`
- *   - ./panes/, ./widgets/  rendering
- * What stays here ties the panes together: loading the session under the
- * cursor, the tree cursor driving the content highlight, `/` search in each
- * pane, the tree dialog, the mouse and render.
+ *   - ./state.ts                     all mutable UI state (`PanelState`)
+ *   - ./ports.ts                     the injected `DataSource` / `ActionSource`: this layer does no I/O
+ *   - ./flows/                       every command that opens a prompt / menu or calls an action (Enter, d, r, e, T, …)
+ *   - ./tree-view.ts                 TREE rows, folds and outline
+ *   - ./content-viewport.ts          CONTENT blocks, layout, scrolling (zz) and line matches
+ *   - ./search-controller.ts         per-pane `/` live search, n/N stepping and highlight views
+ *   - ./tree-dialog-controller.ts    full tree dialog (`a`), live search and `tree-dialog` key dispatch
+ *   - ./archive-dialog-controller.ts archive dialog (`X`), project filter and search sequencer
+ *   - ./changelog-controller.ts      changelog dialog (`@`), per-source cache and spinner
+ *   - ./help-controller.ts           help overlay (`?`), cursor clamping and command execution
+ *   - ./key-sequencer.ts             multi-key sequences such as `gg`
+ *   - ./panes/, ./widgets/           rendering
  *
  * Keys: the first open overlay (`overlays`) takes them; otherwise
  * key → KeySequencer (the focused pane's scope, then global) → ActionId →
  * `dispatch`. The default bindings are listed in docs/keybindings.md.
  *
- * 面板只做协调：弹窗流程在 flows/，TREE / CONTENT 的视图状态在 tree-view.ts / content-viewport.ts；
+ * 面板只做协调：弹窗流程在 flows/，TREE / CONTENT 视图与各大独立弹窗控制器拆分到同级模块；
  * 每个快捷键的行为见 docs/keybindings.md，这里不再重复。
  */
 
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { ResolvedConfig } from "../config/config.ts";
 import type { Component, Focusable, TuiMouseEvent, TuiMouseEventResult } from "@earendil-works/pi-tui";
+import type { ResolvedConfig } from "../config/config.ts";
+import { DEFAULT_KEYMAP, FOCUS_ACTIONS, paneTitleText } from "../config/keymap.ts";
 import { type Binding, compileKeymap, labelsFor, labelsForFocus, matchesKeyId, resolveKeys } from "../config/keys.ts";
-import { DEFAULT_KEYMAP, FOCUS_ACTIONS, isDisabledIn, paneTitleText, TREE_DIALOG_FOOTER, treeDialogHintText } from "../config/keymap.ts";
-import { DEFAULT_OPEN_SHORTCUT, LEFT_COLUMN_RATIO, PANE_IDS, RUNNING_INTERVAL_MS, SESSION_SORT_MODES, SPINNER_INTERVAL_MS, TREE_DIALOG_SCOPE } from "../constants.ts";
-import { t } from "../i18n/index.ts";
-import { clamp, findLastIndex, indicesWhere } from "../utils/indices.ts";
-import { sameSessionFile, sessionFileKey } from "../utils/session-file-key.ts";
-import { cycleMatch, firstMatchFrom, highlightTerms, matchSessionRow, matchTreeRow, parseSearchQuery, stepMatch } from "../data/search.ts";
+import { DEFAULT_OPEN_SHORTCUT, LEFT_COLUMN_RATIO, PANE_IDS, RUNNING_INTERVAL_MS, SESSION_SORT_MODES } from "../constants.ts";
 import { findSessionIndex, sortSessions } from "../data/sessions.ts";
-import { applyTreeFold, defaultFolded, filterTreeRows, nearestListedIndex } from "../data/tree-fold.ts";
+import { defaultFolded, nearestListedIndex } from "../data/tree-fold.ts";
+import { t } from "../i18n/index.ts";
 import type {
 	ActionId,
-	ChangelogSource,
 	ContextUsageInfo,
 	EnterOutcome,
 	KeyHint,
@@ -54,57 +52,55 @@ import type {
 	ListScope,
 	PaneId,
 	PanelMode,
-	PaneSearch,
-	SearchView,
 	SessionInfo,
 	SessionRow,
 	StatusTone,
 	TreeFilter,
 	TreeRow,
 } from "../types.ts";
+import { clamp, findLastIndex } from "../utils/indices.ts";
+import { sameSessionFile, sessionFileKey } from "../utils/session-file-key.ts";
+import { ArchiveDialogController } from "./archive-dialog-controller.ts";
+import { ChangelogController } from "./changelog-controller.ts";
 import { ContentViewport } from "./content-viewport.ts";
 import { confirmDeleteArchivedSessions, restoreArchivedSessions, toggleArchive, togglePin } from "./flows/archive-flows.ts";
 import type { SettingsFlowHost } from "./flows/host.ts";
-import { editSetting, exitSettings, readSettings, reloadSettings, restoreSettingsDefaults, retrySettings } from "./flows/settings-flows.ts";
 import {
 	confirmCloneSession,
 	confirmDeleteSession,
-	confirmShareSession,
 	copyLastReply,
 	openCompactInput,
 	openContextUsage,
-	openImportInput,
 	openNewSessionInput,
 	openRenameInput,
 	openSessionInfo,
 	resumeSession,
-	startExport,
 	startFork,
 } from "./flows/session-flows.ts";
+import { editSetting, exitSettings, readSettings, reloadSettings, restoreSettingsDefaults, retrySettings } from "./flows/settings-flows.ts";
+import { confirmShareSession } from "./flows/share-flows.ts";
+import { openImportInput, startExport } from "./flows/transfer-flows.ts";
 import { copyEntryText, copyTreeNode, openLabelInput, openTreeFilterMenu, restoreTreeNode, type TreeTarget } from "./flows/tree-flows.ts";
-import { boxCell, boxContains, centeredRect, fit, sideBySide, type BoxRect } from "./frame.ts";
+import { fit, sideBySide } from "./frame.ts";
+import { HelpController } from "./help-controller.ts";
 import { KeySequencer } from "./key-sequencer.ts";
 import { hitTest, listVisibleRows, type MouseTarget, panelGeometry } from "./mouse.ts";
 import { renderContentPane } from "./panes/content-pane.ts";
 import { clampFirst, renderSessionsPane, scrollOffset, sessionAtLine, sessionFirstLine, sessionLineCount } from "./panes/sessions-pane.ts";
 import { renderTreePane } from "./panes/tree-pane.ts";
 import type { ActionSource, DataSource, SettingsSource, ThemeSource } from "./ports.ts";
+import { SearchController } from "./search-controller.ts";
 import { applySessionFileState, createInitialState, type PanelState } from "./state.ts";
+import { TreeDialogController } from "./tree-dialog-controller.ts";
 import { TreeView } from "./tree-view.ts";
-import { ArchiveDialog } from "./widgets/archive-dialog.ts";
-import { ChangelogDialog } from "./widgets/changelog-dialog.ts";
 import { ContextUsageDialog } from "./widgets/context-usage-dialog.ts";
-
 import { renderFooter } from "./widgets/footer.ts";
-import { buildHelpLines, compactKeys, helpBoxSize, helpEntryAtRow, helpViewport, overlayHelp, type HelpLine, type HelpOverlayProps } from "./widgets/help-overlay.ts";
 import { InputDialog, type InputDialogSpec } from "./widgets/input-dialog.ts";
-
 import { NoticeDialog, type NoticeDialogSpec } from "./widgets/notice-dialog.ts";
-import { renderSearchStatus, SearchBar } from "./widgets/search-bar.ts";
+import { renderSearchStatus } from "./widgets/search-bar.ts";
 import { SelectDialog, type SelectDialogSpec } from "./widgets/select-dialog.ts";
 import { SessionInfoDialog } from "./widgets/session-info-dialog.ts";
 import { SettingsDialog } from "./widgets/settings-dialog.ts";
-import { TreeDialog } from "./widgets/tree-dialog.ts";
 
 export interface LazyPanelOptions {
 	theme: Theme;
@@ -180,19 +176,6 @@ interface Overlay {
 	base?: boolean;
 }
 
-/**
- * Where the focused pane was when `/` opened the search bar: the live search
- * looks for the first match from here, Esc in the bar comes back here.
- */
-interface SearchOrigin {
-	pane: PaneId;
-	/** Cursor row of the sessions list, row index in the whole tree, or first visible content line. */
-	index: number;
-	/** Tree pane: the row itself and the folds as they were (jumping to a match unfolds branches). */
-	entryId?: string;
-	folded?: Set<string>;
-}
-
 export class LazyPanel implements Component, Focusable {
 	readonly state: PanelState;
 	keymap: Keymap;
@@ -204,6 +187,8 @@ export class LazyPanel implements Component, Focusable {
 	private readonly treeView: TreeView;
 	/** CONTENT pane: blocks of the branch on show, their layout, scrolling and the `/` matches. */
 	private readonly contentViewport: ContentViewport;
+	/** Per-pane `/` search bar, live jump and match highlights. */
+	private readonly search: SearchController;
 	private status: string | undefined;
 	/** Tone of `status` (footer colour): reset to `info` whenever the text changes without one. */
 	private statusTone: StatusTone = "info";
@@ -216,7 +201,6 @@ export class LazyPanel implements Component, Focusable {
 	private readonly currentSessionFile: string | undefined;
 	private disposed = false;
 	private ratio: number;
-	private readonly searchBar: SearchBar;
 	/** Shared centered text prompt: labelling a node, the custom summary instructions, renaming a session. */
 	private readonly inputDialog: InputDialog;
 	/** Shared centered menu: the "Summarize branch?" choice and the delete confirmation. */
@@ -224,15 +208,17 @@ export class LazyPanel implements Component, Focusable {
 	/** Centered read-only notice: Radius sign-in URL / device code. */
 	private readonly noticeDialog: NoticeDialog;
 	/** Full tree in a big box (`a` in the tree pane) with its own cursor, live search and the filter keys. */
-	private readonly treeDialog: TreeDialog;
+	private readonly treeDialog: TreeDialogController;
 	/** `X`: archived sessions from every directory; restore / delete only. */
-	private readonly archiveDialog: ArchiveDialog;
+	private readonly archiveDialog: ArchiveDialogController;
 	/** `i` in SESSIONS: the read-only Session Info box. */
 	private readonly infoDialog: SessionInfoDialog;
 	/** `u` in SESSIONS: the read-only Context usage box. */
 	private readonly usageDialog: ContextUsageDialog;
-	/** `@`: pi's changelog in a big scrollable box. */
-	private readonly changelogDialog: ChangelogDialog;
+	/** `@`: pi's and plugin's changelogs in a big scrollable box. */
+	private readonly changelog: ChangelogController;
+	/** `?`: keyboard shortcuts overlay. */
+	private readonly help: HelpController;
 	private readonly settingsDialog: SettingsDialog;
 	/** What the dialog flows (./flows/) get from the panel; see `FlowHost`. */
 	private readonly flowHost: SettingsFlowHost;
@@ -248,14 +234,6 @@ export class LazyPanel implements Component, Focusable {
 	private readonly overlays: Overlay[];
 	/** `overlays` in drawing order: the base layer (the tree dialog) first, then the rest in list order. */
 	private readonly overlaysBottomUp: Overlay[];
-	/** Cached changelog markdown per source (`null` = absent) so switching tabs or reopening `@` is instant. */
-	private readonly changelogMd = new Map<ChangelogSource, string | null>();
-	/** In-flight changelog reads per source so rapid tab toggles share one read. */
-	private readonly changelogInFlight = new Map<ChangelogSource, Promise<string | undefined>>();
-	/** Monotonic sequence for the active changelog load; stale completions still cache, but never hijack the view. */
-	private changelogLoadSeq = 0;
-	/** Ticker that rotates the changelog loading spinner while the markdown is fetched / rendered. */
-	private changelogSpinner: ReturnType<typeof setInterval> | undefined;
 	/** Ticker behind the SESSIONS "running" spinner; it only exists while pi's agent is busy in the current session. */
 	private runningSpinner: ReturnType<typeof setInterval> | undefined;
 	/** Frame of that spinner (see `SessionsPaneProps.runningFrame`). */
@@ -264,8 +242,6 @@ export class LazyPanel implements Component, Focusable {
 	private entering = false;
 	/** Keys of an unfinished multi-key sequence such as "gg" (panes and tree dialog alike). */
 	private keys: KeySequencer;
-	/** Only global search bindings are active alongside the archive's fixed list keys. */
-	private archiveSearchKeys: KeySequencer;
 	private _focused = false;
 	/** Debounced reload of tree + content after the sessions cursor moved. */
 	private sessionLoadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -273,10 +249,6 @@ export class LazyPanel implements Component, Focusable {
 	private sessionLoadResolve: (() => void) | undefined;
 	/** Terminal width from the last render, used to size the help overlay when clamping its scroll. */
 	private lastWidth = 80;
-	/** 上一次绘制时帮助弹窗在屏幕上的位置（draw 里记）；鼠标命中只认这一份，没画过就点不到。 */
-	private helpRect: BoxRect | undefined;
-	/** Set while the search bar is open (`mode === "search"`). */
-	private searchOrigin: SearchOrigin | undefined;
 	/**
 	 * Set while a flow waits on something outside the panel (Radius browser
 	 * sign-in): Esc calls it instead of closing the panel.
@@ -288,19 +260,24 @@ export class LazyPanel implements Component, Focusable {
 		this.keymap = o.keymap ?? DEFAULT_KEYMAP;
 		this.bindings = compileKeymap(this.keymap);
 		this.keys = new KeySequencer(this.bindings, () => this.o.requestRender());
-		this.archiveSearchKeys = this.createArchiveSearchKeys();
 		this.treeView = new TreeView(this.state);
 		this.contentViewport = new ContentViewport({ theme: o.theme, state: this.state, onChange: () => this.o.requestRender() });
 		this.ratio = o.leftColumnRatio ?? LEFT_COLUMN_RATIO;
 		this.status = o.status;
 		this.locateSessionFile = o.currentSessionFile;
 		this.currentSessionFile = o.currentSessionFile;
-		this.searchBar = new SearchBar({
+		this.search = new SearchController({
 			theme: o.theme,
-			onSubmit: (q) => this.submitSearch(q),
-			onCancel: () => this.cancelSearch(),
-			// 每敲一个键就实时搜索（Enter / Esc 的回调先于这里触发，那时已经退出搜索模式）。
-			onChange: () => this.onSearchInput(),
+			state: this.state,
+			treeView: this.treeView,
+			contentViewport: this.contentViewport,
+			getSessions: () => this.sessions,
+			getKeymap: () => this.keymap,
+			getFocused: () => this._focused,
+			setSessionsCursor: (index) => this.setSessionsCursor(index),
+			placeTreeCursor: (index) => this.placeTreeCursor(index),
+			setStatus: (text, tone) => this.setStatus(text, tone),
+			requestRender: () => this.o.requestRender(),
 		});
 		this.inputDialog = new InputDialog({
 			theme: o.theme,
@@ -311,22 +288,71 @@ export class LazyPanel implements Component, Focusable {
 			onChange: () => this.o.requestRender(),
 		});
 		this.noticeDialog = new NoticeDialog({ theme: o.theme });
-		this.treeDialog = new TreeDialog({
+		this.treeDialog = new TreeDialogController({
 			theme: o.theme,
-			onChange: () => this.o.requestRender(),
+			state: this.state,
+			treeView: this.treeView,
+			getKeymap: () => this.keymap,
+			getKeys: () => this.keys,
+			getLoadedSessionFile: () => this.loadedSessionFile,
+			getFocused: () => this._focused,
+			clearStatus: () => this.clearStatus(),
+			setStatus: (text, tone) => this.setStatus(text, tone),
+			syncContentToTree: () => this.syncContentToTree(),
+			toggleFold: (base, entryId) => this.toggleFold(base, entryId),
+			toggleLabelTimestamps: () => this.toggleLabelTimestamps(),
+			setTreeFilter: (filter) => this.setTreeFilter(filter),
+			toggleTreeFilter: (filter) => this.toggleTreeFilter(filter),
+			onCopyNode: (target) => void copyTreeNode(this.flowHost, target),
+			onLabelNode: (target) => openLabelInput(this.flowHost, target),
+			onRestoreNode: (target) => restoreTreeNode(this.flowHost, target),
+			requestRender: () => this.o.requestRender(),
 		});
-		this.archiveDialog = new ArchiveDialog({
+		this.archiveDialog = new ArchiveDialogController({
 			theme: o.theme,
-			onChange: () => this.o.requestRender(),
+			state: this.state,
+			data: o.data,
+			...(o.currentProjectCwd ? { currentProjectCwd: o.currentProjectCwd } : {}),
+			isDisposed: () => this.disposed,
+			canOpen: () => !this.disposed && !this.entering && !this.state.sessionStateBusy && this.state.mode !== "search" && !this.activeOverlay(),
+			getKeymap: () => this.keymap,
+			getBindings: () => this.bindings,
+			getFocused: () => this._focused,
+			clearGlobalKeys: () => this.keys.clear(),
+			baseMode: () => this.baseMode(),
+			dialogMaxRows: () => this.dialogMaxRows(),
+			openMenu: (mode, spec) => this.openMenu(mode, spec),
+			closeDialogs: () => this.closeDialogs(),
+			clearStatus: () => this.clearStatus(),
+			setStatus: (text, tone) => this.setStatus(text, tone),
+			onRestore: (rows) => void restoreArchivedSessions(this.flowHost, rows),
+			onDelete: (rows) => confirmDeleteArchivedSessions(this.flowHost, rows),
+			requestRender: () => this.o.requestRender(),
 		});
 		this.infoDialog = new SessionInfoDialog({ theme: o.theme });
 		this.usageDialog = new ContextUsageDialog({ theme: o.theme });
-		this.changelogDialog = new ChangelogDialog({
+		this.changelog = new ChangelogController({
 			theme: o.theme,
-			onClose: () => this.closeChangelog(),
-			onSelectSource: (source) => {
-				void this.loadChangelogSource(source);
-			},
+			state: this.state,
+			...(o.data.loadChangelog ? { loadChangelog: o.data.loadChangelog } : {}),
+			isDisposed: () => this.disposed,
+			isCloseKey: (data) => this.isAction(data, "global", "changelog"),
+			baseMode: () => this.baseMode(),
+			clearStatus: () => this.clearStatus(),
+			setStatus: (text, tone) => this.setStatus(text, tone),
+			requestRender: () => this.o.requestRender(),
+		});
+		this.help = new HelpController({
+			theme: o.theme,
+			state: this.state,
+			getKeymap: () => this.keymap,
+			getWidth: () => this.lastWidth,
+			getHeight: () => this.o.getHeight(),
+			isHelpKey: (data) => this.isAction(data, "global", "help"),
+			clearKeys: () => this.keys.clear(),
+			clearStatus: () => this.clearStatus(),
+			dispatch: (action) => this.dispatch(action),
+			requestRender: () => this.o.requestRender(),
 		});
 		this.settingsDialog = new SettingsDialog({
 			state: this.state.settings,
@@ -356,45 +382,35 @@ export class LazyPanel implements Component, Focusable {
 			widgetOverlay(this.infoDialog),
 			{ ...widgetOverlay(this.usageDialog), handleMouse: (event) => this.usageMouse(event) },
 			{
-				isOpen: () => this.changelogDialog.isOpen,
-				handleInput: (data) => this.handleChangelogInput(data),
-				handleMouse: (event) => this.changelogMouse(event),
-				draw: (lines, width) => this.changelogDialog.overlay(lines, width),
-				hints: () => this.changelogDialog.hints,
+				isOpen: () => this.changelog.isOpen,
+				handleInput: (data) => this.changelog.handleInput(data),
+				handleMouse: (event) => this.changelog.handleMouse(event),
+				draw: (lines, width) => this.changelog.overlay(lines, width),
+				hints: () => this.changelog.hints,
 			},
 			// A previously requested async info/prompt may arrive while settings is open.
 			// Keep those dialogs above settings in both paint order and input priority.
 			{ ...widgetOverlay(this.settingsDialog), base: true, handleMouse: (event) => this.settingsMouse(event) },
 			{
-				isOpen: () => this.state.helpOpen,
-				handleInput: (data) => this.handleHelpInput(data),
-				handleMouse: (event) => this.helpMouse(event),
-				draw: (lines, width) => {
-					this.syncHelpViewport(width, lines.length);
-					// 记下这次画出来的位置（和 syncHelpViewport 用同一份尺寸）：鼠标点按只认它。
-					const size = helpBoxSize(width, lines.length);
-					this.helpRect = centeredRect(width, lines.length, size.width, size.height);
-					return overlayHelp(lines, this.helpProps(), width);
-				},
-				hints: () => [
-					["j/k/↑↓", t("hint.move")],
-					["Enter", t("help.run")],
-					[compactKeys([...new Set(["Esc", "q", ...labelsFor(this.keymap, "global", "help")])]), t("hint.close")],
-				],
+				isOpen: () => this.help.isOpen,
+				handleInput: (data) => this.help.handleInput(data),
+				handleMouse: (event) => this.help.handleMouse(event),
+				draw: (lines, width) => this.help.draw(lines, width),
+				hints: () => this.help.hints(),
 			},
 			{
 				isOpen: () => this.archiveDialog.isOpen,
-				handleInput: (data) => this.handleArchiveInput(data),
-				handleMouse: (event) => this.archiveMouse(event),
+				handleInput: (data) => this.archiveDialog.handleInput(data),
+				handleMouse: (event) => this.archiveDialog.handleMouse(event),
 				draw: (lines, width) => this.archiveDialog.overlay(lines, width),
 				hints: () => this.archiveDialog.hints,
 				base: true,
 			},
 			{
 				isOpen: () => this.treeDialog.isOpen,
-				handleInput: (data) => this.handleTreeDialogInput(data),
-				handleMouse: (event) => this.treeDialogMouse(event),
-				draw: (lines, width) => this.treeDialog.overlay(lines, width, this.state.showLabelTimestamps),
+				handleInput: (data) => this.treeDialog.handleInput(data),
+				handleMouse: (event) => this.treeDialog.handleMouse(event),
+				draw: (lines, width) => this.treeDialog.overlay(lines, width),
 				hints: () => this.treeDialog.hints,
 				base: true,
 			},
@@ -408,7 +424,7 @@ export class LazyPanel implements Component, Focusable {
 			currentSessionFile: o.currentSessionFile,
 			skipSummaryPrompt: o.skipSummaryPrompt ?? false,
 			isDisposed: () => this.disposed,
-			archiveOpenHint: () => this.archiveOpenHint(),
+			archiveOpenHint: () => this.archiveDialog.openHint(),
 			removeArchivedRows: (files) => this.archiveDialog.removeRows(files),
 			setStatus: (text, tone) => this.setStatus(text, tone),
 			sessionRows: () => this.sessions,
@@ -438,11 +454,10 @@ export class LazyPanel implements Component, Focusable {
 			refreshConfig: (config) => {
 				// 重建键位让编辑过的快捷键立即生效（未完成的多键序列被丢弃）。
 				this.keys.clear();
-				this.archiveSearchKeys.clear();
 				this.keymap = config.keymap;
 				this.bindings = compileKeymap(this.keymap);
 				this.keys = new KeySequencer(this.bindings, () => this.o.requestRender());
-				this.archiveSearchKeys = this.createArchiveSearchKeys();
+				this.archiveDialog.rebuildKeys();
 				this.ratio = config.leftColumnRatio;
 				// 正文排版含角色等本地化标题，但 ContentViewport 把当前语言算进了排版缓存的键里：
 				// 换语言下次渲染会自己重排；这里不再无条件清缓存，否则改键位、保存任意一项都会
@@ -463,10 +478,10 @@ export class LazyPanel implements Component, Focusable {
 	}
 	set focused(v: boolean) {
 		this._focused = v;
-		this.searchBar.focused = v && this.state.mode === "search";
+		this.search.focused = v;
 		this.inputDialog.focused = v && this.inputDialog.isOpen;
-		this.treeDialog.focused = v && this.treeDialog.isOpen;
-		this.archiveDialog.focused = v && this.archiveDialog.isOpen;
+		this.treeDialog.focused = v;
+		this.archiveDialog.focused = v;
 	}
 
 	// -----------------------------------------------------------------------
@@ -483,7 +498,7 @@ export class LazyPanel implements Component, Focusable {
 		this.locateSessionFile = undefined;
 		if (await this.listSessions(keep)) {
 			const archived = keep && [...this.state.archivedFiles].some((f) => sameSessionFile(f, keep));
-			this.setStatus(archived ? t("status.currentSessionArchived", { hint: this.archiveOpenHint() }) : undefined);
+			this.setStatus(archived ? t("status.currentSessionArchived", { hint: this.archiveDialog.openHint() }) : undefined);
 			await this.loadSelectedSession();
 		}
 	}
@@ -519,7 +534,7 @@ export class LazyPanel implements Component, Focusable {
 		const idx = findSessionIndex(this.sessions, keepFile);
 		this.state.cursor.sessions = idx >= 0 ? idx : clamp(this.state.cursor.sessions, 0, Math.max(0, this.sessions.length - 1));
 		// 列表变了（首次加载、C / A 切范围、删除 / 改名 / 排序）：SESSIONS 的搜索结果按新列表重算，关键字保留。
-		this.refreshSearch("sessions");
+		this.search.refresh("sessions");
 		this.o.requestRender();
 		return true;
 	}
@@ -602,7 +617,7 @@ export class LazyPanel implements Component, Focusable {
 	private setTree(rows: TreeRow[], folded: Set<string>): void {
 		this.treeView.set(rows, folded);
 		// 树换了（换会话、打标签、换过滤）：TREE 的搜索结果按新树重算。
-		this.refreshSearch("tree");
+		this.search.refresh("tree");
 	}
 
 	/**
@@ -689,7 +704,7 @@ export class LazyPanel implements Component, Focusable {
 
 		// 搜索模式：所有按键交给输入框（Enter/Esc 由 SearchBar 回调处理）。
 		if (this.state.mode === "search") {
-			this.searchBar.handleInput(data);
+			this.search.handleInput(data);
 			return;
 		}
 
@@ -712,7 +727,7 @@ export class LazyPanel implements Component, Focusable {
 				return;
 			}
 			if (this.state.search[this.state.focus]) {
-				this.clearSearch(this.state.focus);
+				this.search.clear(this.state.focus);
 				return;
 			}
 			// SESSIONS 有多选时 Esc 先清空选中，再按一次才退出面板（lazygit 的做法）。
@@ -741,74 +756,6 @@ export class LazyPanel implements Component, Focusable {
 	/** The dialog / overlay that has the keys: the first open one in `overlays`. */
 	private activeOverlay(): Overlay | undefined {
 		return this.overlays.find((ov) => ov.isOpen());
-	}
-
-	/** Keys while the changelog box is open: it scrolls / closes itself, and the `@` key (whatever it is bound to) closes it too. */
-	private handleChangelogInput(data: string): void {
-		if (this.isAction(data, "global", "changelog")) this.closeChangelog();
-		else this.changelogDialog.handleInput(data);
-		this.o.requestRender();
-	}
-
-	private handleHelpInput(data: string): void {
-		// 关闭：Esc、q，或用户绑定给 help 的那个键（默认 ?）。
-		const closes = matchesKeyId(data, "escape") || matchesKeyId(data, "q") || this.isAction(data, "global", "help");
-		if (closes) {
-			this.closeHelp();
-			return;
-		} else if (matchesKeyId(data, "j") || matchesKeyId(data, "down")) {
-			this.state.helpCursor++;
-		} else if (matchesKeyId(data, "k") || matchesKeyId(data, "up")) {
-			this.state.helpCursor--;
-		} else if (matchesKeyId(data, "return")) {
-			this.activateHelpEntry();
-			return;
-		} else {
-			return;
-		}
-		this.syncHelp();
-		this.o.requestRender();
-	}
-
-	/** 帮助弹窗的渲染 / 命中入参（光标和滚动位置都放在 PanelState 里）。 */
-	private helpProps(): HelpOverlayProps {
-		return { keymap: this.keymap, focus: this.state.focus, cursor: this.state.helpCursor, scroll: this.state.helpScroll, theme: this.o.theme };
-	}
-
-	/** 帮助里可执行的命令，按下标选（分区标题、提示行和空白行都不参与）。 */
-	private helpEntries(): Extract<HelpLine, { kind: "binding" }>[] {
-		return buildHelpLines(this.keymap, this.state.focus).filter((line) => line.kind === "binding");
-	}
-
-	/** Enter（以及鼠标双击）：先关帮助再执行选中的命令。 */
-	private activateHelpEntry(): void {
-		this.syncHelp();
-		const entry = this.helpEntries()[this.state.helpCursor];
-		if (!entry) return;
-		// 直接分发动作，不重放键位（搜索中的 n、自定义同键覆盖都不能改变所选命令）。
-		// 先关帮助，确认框/输入框照常由原有 flow 打开；本次 Enter 不再交给新弹窗。
-		this.closeHelp();
-		this.dispatch(entry.action);
-	}
-
-	/** 按上一次渲染的尺寸夹取帮助的光标 / 滚动位置（按键和鼠标都从这里走）。 */
-	private syncHelp(): void {
-		this.syncHelpViewport(this.lastWidth, Math.max(8, this.o.getHeight()) - 1);
-	}
-
-	private syncHelpViewport(width: number, height: number): void {
-		const view = helpViewport(this.keymap, this.state.focus, width, height, this.state.helpCursor, this.state.helpScroll);
-		this.state.helpCursor = view.cursor;
-		this.state.helpScroll = view.scroll;
-	}
-
-	private closeHelp(): void {
-		this.state.helpOpen = false;
-		this.state.helpCursor = 0;
-		this.state.helpScroll = 0;
-		this.helpRect = undefined;
-		this.keys.clear();
-		this.o.requestRender();
 	}
 
 	/** Does a single raw key resolve to `action` in `scope`? */
@@ -879,15 +826,6 @@ export class LazyPanel implements Component, Focusable {
 		const cancel = this.pendingCancel;
 		this.pendingCancel = undefined;
 		cancel?.();
-	}
-
-	private openHelp(): void {
-		this.keys.clear();
-		this.clearStatus();
-		this.state.helpOpen = true;
-		this.state.helpCursor = 0;
-		this.state.helpScroll = 0;
-		this.o.requestRender();
 	}
 
 	// -----------------------------------------------------------------------
@@ -1008,16 +946,13 @@ export class LazyPanel implements Component, Focusable {
 	}
 
 	// -----------------------------------------------------------------------
-	// Mouse in dialogs (list / multi-region dialogs; the keyboard stays primary)
+	// Mouse in shared dialogs (widgets without a dedicated controller)
 	// -----------------------------------------------------------------------
 
 	/**
 	 * 弹窗鼠标的统一外壳：只处理滚轮和点击（press / move / drag 交回终端做文本选择），
 	 * 处理完重画并吞掉事件 —— 无论指针落在哪儿，点击都不会落到下面的面板上。
 	 * 指针在弹窗外面 / 边框上时各 handler 什么都不做（点空白绝不关闭弹窗）。
-	 *
-	 * 每个弹窗的"点击意味着什么"都写在这里（和面板的 handleClick 一样集中），
-	 * 双击 = Enter 走的是弹窗自己那条 Enter 路径（activate / 树对话框的 restore）。
 	 */
 	private overlayMouse(event: TuiMouseEvent, wheel: () => void, click: (double: boolean) => void): TuiMouseEventResult | undefined {
 		if (event.type === "wheel") wheel();
@@ -1042,51 +977,6 @@ export class LazyPanel implements Component, Focusable {
 				const index = this.selectDialog.indexAt(event.x, event.y);
 				// 双击的两下都要点在同一项上才算 Enter（SelectDialog.click）：打开菜单的那次连击不会顺手把它答了。
 				if (index !== undefined) this.selectDialog.click(index, double);
-			},
-		);
-	}
-
-	/** 帮助：单击选中一条命令，双击执行（等价 Enter），滚轮按行数移动选中项。 */
-	private helpMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		return this.overlayMouse(
-			event,
-			() => {
-				const rect = this.helpRect;
-				if (!rect || !boxContains(rect, event.x, event.y)) return;
-				const count = this.helpEntries().length;
-				this.state.helpCursor = clamp(this.state.helpCursor + (event.wheelDelta ?? 0), 0, Math.max(0, count - 1));
-				this.syncHelp();
-			},
-			(double) => {
-				const rect = this.helpRect;
-				const cell = rect ? boxCell(rect, event.x, event.y) : undefined;
-				const entry = rect && cell ? helpEntryAtRow(this.helpProps(), rect.width, rect.height, cell.row) : undefined;
-				if (entry === undefined) return; // 分区标题 / 提示 / 空白行：点了不做事
-				this.state.helpCursor = entry;
-				this.syncHelp();
-				if (double) this.activateHelpEntry(); // 双击 = Enter：关掉帮助再执行
-			},
-		);
-	}
-
-	/**
-	 * 树对话框：单击行选中（并像搜索框里按 Esc 一样把按键交还给列表，关键字保留），
-	 * 单击搜索行聚焦它，双击 = Enter（恢复节点），滚轮移动光标。
-	 */
-	private treeDialogMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		return this.overlayMouse(
-			event,
-			() => this.treeDialog.wheel(event.x, event.y, event.wheelDelta ?? 0),
-			(double) => {
-				const hit = this.treeDialog.indexAt(event.x, event.y);
-				if (hit === "search") {
-					this.treeDialog.focusSearch();
-					return;
-				}
-				if (hit === undefined) return;
-				this.treeDialog.leaveSearch();
-				this.treeDialog.moveTo(hit);
-				if (double) restoreTreeNode(this.flowHost, this.dialogTreeNode());
 			},
 		);
 	}
@@ -1119,21 +1009,10 @@ export class LazyPanel implements Component, Focusable {
 		);
 	}
 
-	/** changelog：滚轮滚内容；点顶部标签栏切来源，点正文只吞掉不做动作。 */
-	private changelogMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		return this.overlayMouse(
-			event,
-			() => this.changelogDialog.wheel(event.x, event.y, event.wheelDelta ?? 0),
-			() => {
-				this.changelogDialog.click(event.x, event.y);
-			},
-		);
-	}
-
 	/**
 	 * Execute one logical action of the panes (the tree dialog has its own,
-	 * `dispatchInTreeDialog`). Every ActionId is listed, so adding one without
-	 * handling it here fails the type check.
+	 * `TreeDialogController.dispatch`). Every ActionId is listed, so adding one
+	 * without handling it here fails the type check.
 	 */
 	dispatch(action: ActionId): void {
 		if (this.disposed || this.state.sessionStateBusy) return;
@@ -1163,16 +1042,16 @@ export class LazyPanel implements Component, Focusable {
 				void this.setScope("all");
 				return;
 			case "help":
-				this.openHelp();
+				this.help.open();
 				return;
 			case "search":
-				this.openSearch();
+				this.search.open();
 				return;
 			case "search-next":
-				this.stepSearch(1);
+				this.search.step(1);
 				return;
 			case "search-prev":
-				this.stepSearch(-1);
+				this.search.step(-1);
 				return;
 			case "move-down":
 				this.moveCursor(1);
@@ -1212,7 +1091,7 @@ export class LazyPanel implements Component, Focusable {
 				openTreeFilterMenu(this.flowHost, this.loadedSessionFile);
 				return;
 			case "tree-open":
-				this.openTreeDialog();
+				this.treeDialog.open();
 				return;
 			case "tree-fold":
 				this.toggleTreeFold();
@@ -1276,13 +1155,13 @@ export class LazyPanel implements Component, Focusable {
 				void togglePin(this.flowHost);
 				return;
 			case "archive-open":
-				void this.openArchiveDialog();
+				void this.archiveDialog.open();
 				return;
 			case "settings-open":
 				this.openSettings();
 				return;
 			case "changelog":
-				void this.openChangelog();
+				void this.changelog.open();
 				return;
 			case "tree-filter-default":
 			case "tree-filter-no-tools":
@@ -1290,7 +1169,7 @@ export class LazyPanel implements Component, Focusable {
 			case "tree-filter-labeled":
 			case "tree-filter-all":
 			case "tree-dialog-close":
-				// 只在树对话框里有意义（dispatchInTreeDialog）；用户把它们绑到面板 scope 时提示一下。
+				// 只在树对话框里有意义（TreeDialogController）；用户把它们绑到面板 scope 时提示一下。
 				this.setStatus(t("status.notImplemented", { action }));
 				return;
 			default: {
@@ -1350,6 +1229,13 @@ export class LazyPanel implements Component, Focusable {
 		void this.syncContentToTree();
 	}
 
+	/** Put the tree cursor on visible row `index` and sync the content pane even if the index did not change (the rows under it may have). */
+	private placeTreeCursor(index: number): void {
+		this.state.cursor.tree = this.treeView.clampIndex(index);
+		this.o.requestRender();
+		void this.syncContentToTree();
+	}
+
 	/** y (content pane): copy the highlighted message's full text (same as TREE y). */
 	private copyContentBlock(): Promise<void> {
 		const file = this.loadedSessionFile;
@@ -1386,7 +1272,7 @@ export class LazyPanel implements Component, Focusable {
 			this.state.cursor.sessions = 0;
 			this.state.listScroll.sessions = null;
 			this.state.selectedSessionFiles.clear();
-			this.refreshSearch("sessions");
+			this.search.refresh("sessions");
 			this.setStatus(undefined);
 			await this.loadSelectedSession();
 		} finally {
@@ -1395,366 +1281,8 @@ export class LazyPanel implements Component, Focusable {
 		}
 	}
 
-	/**
-	 * X: load the archived sessions of every directory and open the management
-	 * dialog. It starts filtered to the current project; `p` reaches the others.
-	 * Read-only until the user restores / deletes something, so this only reads
-	 * the metadata and the session list.
-	 */
-	private async openArchiveDialog(): Promise<void> {
-		if (this.disposed || this.entering || this.state.sessionStateBusy || this.state.mode === "search" || this.activeOverlay()) return;
-		const load = this.o.data.listArchivedSessions;
-		if (!load) {
-			this.setStatus(t("status.archiveUnavailable"));
-			return;
-		}
-		this.keys.clear();
-		this.archiveSearchKeys.clear();
-		this.state.sessionStateBusy = true;
-		this.setStatus(t("status.loadingSessions"));
-		try {
-			const files = this.o.data.loadSessionState ? await this.o.data.loadSessionState() : undefined;
-			if (files) applySessionFileState(this.state, files);
-			const rows = await load(new Set(this.state.archivedFiles));
-			if (this.disposed) return;
-			this.state.mode = "archive";
-			this.status = undefined;
-			const searchKey = labelsFor(this.keymap, "global", "search")[0];
-
-			this.archiveDialog.open({
-				rows,
-				...(this.o.currentProjectCwd ? { currentProject: this.o.currentProjectCwd } : {}),
-				...(searchKey ? { searchKey } : {}),
-				onRestore: (rows) => void restoreArchivedSessions(this.flowHost, rows),
-				onDelete: (rows) => confirmDeleteArchivedSessions(this.flowHost, rows),
-				onProjectMenu: () => this.openArchiveProjectMenu(),
-				onClose: () => this.closeArchiveDialog(),
-			});
-			this.archiveDialog.focused = this._focused;
-			this.o.requestRender();
-		} catch (err) {
-			if (!this.disposed) this.setStatus(t("status.listFailed", { error: (err as Error).message }), "error");
-		} finally {
-			this.state.sessionStateBusy = false;
-			this.o.requestRender();
-		}
-	}
-
-	private closeArchiveDialog(): void {
-		this.archiveSearchKeys.clear();
-		this.archiveDialog.close();
-		this.archiveDialog.focused = false;
-		this.state.mode = this.baseMode();
-		this.o.requestRender();
-	}
-
-	private createArchiveSearchKeys(): KeySequencer {
-		return new KeySequencer(
-			this.bindings.filter((binding) => binding.scope === "global" && binding.action === "search"),
-			() => this.o.requestRender(),
-		);
-	}
-
-	/** The search field owns text input; otherwise buffer search sequences before trying fixed list keys. */
-	private handleArchiveInput(data: string): void {
-		if (this.archiveDialog.searchFocused) {
-			this.archiveDialog.handleSearchInput(data);
-			return;
-		}
-		if (matchesKeyId(data, "escape")) {
-			this.archiveDialog.handleInput(data);
-			return;
-		}
-		const pending = this.archiveSearchKeys.hasPending;
-		const result = this.archiveSearchKeys.feed("global", data);
-		if (result.kind === "action") {
-			this.archiveDialog.focusSearch();
-			return;
-		}
-		// Never replay an invalid sequence's last key as a restore or delete.
-		if (result.kind === "none" && (!pending || matchesKeyId(data, "q"))) this.archiveDialog.handleInput(data);
-	}
-
-	/** Archive dialog mouse: click a search row / list row, double-click restores, wheel moves. */
-	private archiveMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
-		return this.overlayMouse(
-			event,
-			() => this.archiveDialog.wheel(event.x, event.y, event.wheelDelta ?? 0),
-			(double) => {
-				const hit = this.archiveDialog.indexAt(event.x, event.y);
-				if (hit === undefined) return;
-				this.archiveSearchKeys.clear();
-				if (hit === "search") {
-					this.archiveDialog.focusSearch();
-					return;
-				}
-				this.archiveDialog.leaveSearch();
-				this.archiveDialog.moveTo(hit);
-				if (double) {
-					const row = this.archiveDialog.selectedRow;
-					if (row) void restoreArchivedSessions(this.flowHost, [row]);
-				}
-			},
-		);
-	}
-
-	/** p in the archive dialog: the current project first, then all projects, then every other archived project. */
-	private openArchiveProjectMenu(): void {
-		const choices = this.archiveDialog.projectChoices;
-		const selected = choices.findIndex((choice) => choice.value === this.archiveDialog.projectFilter);
-		this.openMenu("archive", {
-			title: t("archive.projectTitle"),
-			items: choices.map((choice) => choice.label),
-			maxRows: this.dialogMaxRows(),
-			...(selected >= 0 ? { initialIndex: selected } : {}),
-			hints: [["Enter", t("hint.choose")], ["Esc", t("hint.cancel")]],
-			onSelect: (index) => {
-				const choice = choices[index];
-				this.closeDialogs();
-				if (choice) this.archiveDialog.setProject(choice.value);
-				this.o.requestRender();
-			},
-			onCancel: () => this.closeDialogs(),
-		});
-	}
-
-	/** Hint naming the configured global key that opens the archive dialog (empty when unbound). */
-	private archiveOpenHint(): string {
-		const key = labelsFor(this.keymap, "global", "archive-open")[0];
-		return key ? t("hint.openArchive", { key }) : "";
-	}
-
 	// -----------------------------------------------------------------------
-	// Search (/, n, N): lazygit-style, per pane, jump instead of filter
-	// -----------------------------------------------------------------------
-
-	/** `/`: open the bar pre-filled with the pane's query (cursor at the end) and remember where the pane is. */
-	private openSearch(): void {
-		const pane = this.state.focus;
-		this.searchOrigin = this.snapshotOrigin(pane);
-		this.state.mode = "search";
-		this.searchBar.reset(this.state.search[pane]?.query ?? "", true);
-		this.searchBar.focused = this._focused;
-		this.o.requestRender();
-	}
-
-	/** The focused pane's position as of `/`: the live search starts looking here and Esc comes back here. */
-	private snapshotOrigin(pane: PaneId): SearchOrigin {
-		if (pane === "tree") {
-			const row = this.treeView.cursorRow();
-			// 树的匹配记的是整棵树的行号，所以原位置也换算成整棵树的行号；折叠状态一并记下。
-			const index = this.treeView.cursorTreeIndex();
-			return { pane, index: Math.max(0, index), ...(row ? { entryId: row.entryId } : {}), folded: new Set(this.state.treeFolded) };
-		}
-		return { pane, index: this.state.cursor[pane] };
-	}
-
-	/** Every keystroke in the bar: search live (Enter / Esc have already left search mode when their keystroke lands here). */
-	private onSearchInput(): void {
-		if (this.state.mode === "search" && this.searchOrigin) this.applyLiveSearch(this.searchBar.getValue().trim());
-		this.o.requestRender();
-	}
-
-	/**
-	 * Search `query` in the pane the bar was opened for and jump to the first
-	 * match at or after the origin (wrapping to the first one). Every change
-	 * starts over from the origin, like vim's incsearch: an empty query, or one
-	 * without matches, puts the pane back where it was.
-	 */
-	private applyLiveSearch(query: string): void {
-		const origin = this.searchOrigin;
-		if (!origin) return;
-		const pane = origin.pane;
-		if (this.state.search[pane]?.query === query) return;
-		if (!query) {
-			delete this.state.search[pane];
-			this.restoreOrigin(origin);
-			return;
-		}
-		const matches = this.findMatches(pane, query);
-		const search: PaneSearch = { query, matches, current: -1 };
-		this.state.search[pane] = search;
-		// 折叠先回到搜索前的样子，再为新的目标展开（上一次按键跳到的匹配可能展开了别的段）。
-		if (pane === "tree" && origin.folded) this.state.treeFolded = new Set(origin.folded);
-		const first = firstMatchFrom(matches, origin.index);
-		if (first < 0) {
-			this.restoreOrigin(origin);
-			return;
-		}
-		search.current = first;
-		this.jumpToMatch(pane, matches[first]!);
-	}
-
-	/** Enter in the bar: keep the query (the live search already jumped) and hand the keys back to the pane. */
-	private submitSearch(query: string): void {
-		const q = query.trim();
-		// 一般情况下实时搜索已经跑过；直接回车（比如打开后没改预填的关键字）时补一次。
-		if (this.searchOrigin && this.state.search[this.searchOrigin.pane]?.query !== q) this.applyLiveSearch(q);
-		this.state.mode = "normal";
-		this.searchBar.focused = false;
-		this.searchOrigin = undefined;
-		this.o.requestRender();
-	}
-
-	/** Esc in the bar: drop the query and put the pane back where `/` found it. */
-	private cancelSearch(): void {
-		const origin = this.searchOrigin;
-		this.state.mode = "normal";
-		this.searchBar.focused = false;
-		this.searchOrigin = undefined;
-		if (origin) {
-			delete this.state.search[origin.pane];
-			this.restoreOrigin(origin);
-		}
-		this.o.requestRender();
-	}
-
-	/** Esc in normal mode: end the pane's search, the cursor stays where it is. */
-	private clearSearch(pane: PaneId): void {
-		delete this.state.search[pane];
-		this.o.requestRender();
-	}
-
-	/** Put the pane back to where it was when `/` was pressed (folds included for the tree). */
-	private restoreOrigin(origin: SearchOrigin): void {
-		switch (origin.pane) {
-			case "sessions":
-				this.setSessionsCursor(origin.index);
-				return;
-			case "tree": {
-				if (origin.folded) this.state.treeFolded = new Set(origin.folded);
-				this.treeView.refresh();
-				const idx = this.treeView.indexOf(origin.entryId);
-				this.placeTreeCursor(idx >= 0 ? idx : this.state.cursor.tree);
-				return;
-			}
-			case "content":
-				this.contentViewport.scrollTo(origin.index);
-				return;
-		}
-	}
-
-	/** Put the tree cursor on visible row `index` and sync the content pane even if the index did not change (the rows under it may have). */
-	private placeTreeCursor(index: number): void {
-		this.state.cursor.tree = this.treeView.clampIndex(index);
-		this.o.requestRender();
-		void this.syncContentToTree();
-	}
-
-	/** Matches of `query` in `pane`: row indices of the sessions list / the whole tree, or body lines of the content layout. */
-	private findMatches(pane: PaneId, query: string): number[] {
-		if (pane === "content") return this.contentViewport.matches(query);
-		const parsed = parseSearchQuery(query);
-		if (pane === "sessions") return indicesWhere(this.sessions, (r) => matchSessionRow(r, parsed));
-		return indicesWhere(this.treeView.rows, (r) => matchTreeRow(r, parsed));
-	}
-
-	/** Recompute a list pane's matches after its rows changed; the query stays. */
-	private refreshSearch(pane: "sessions" | "tree"): void {
-		const search = this.state.search[pane];
-		if (!search) return;
-		search.matches = this.findMatches(pane, search.query);
-		search.current = search.matches.length ? clamp(search.current, 0, search.matches.length - 1) : -1;
-	}
-
-	/** Up-to-date matches of a pane's search (the content pane's follow the layout). */
-	private matchesOf(pane: PaneId, search: PaneSearch): number[] {
-		if (pane === "content") {
-			search.matches = this.contentViewport.matches(search.query);
-			search.current = search.matches.length ? clamp(search.current, 0, search.matches.length - 1) : -1;
-		}
-		return search.matches;
-	}
-
-	/**
-	 * n / N: the next / previous match of the focused pane's search, wrapping
-	 * around. The list panes count from the cursor (vim's n / N), the content
-	 * pane from the match it last jumped to (its scroll position cannot always
-	 * reach the match, so it is no cursor).
-	 */
-	private stepSearch(delta: 1 | -1): void {
-		const pane = this.state.focus;
-		const search = this.state.search[pane];
-		if (!search) {
-			this.setStatus(t("status.noActiveSearch"));
-			return;
-		}
-		const matches = this.matchesOf(pane, search);
-		if (matches.length === 0) {
-			this.setStatus(t("status.noMatches"));
-			return;
-		}
-		// 列表面板从光标数起（vim 的 n / N）；CONTENT 没有光标，从上次跳到的匹配数起。
-		const next =
-			pane === "content"
-				? cycleMatch(search.current, delta, matches.length)
-				: stepMatch(matches, pane === "sessions" ? this.state.cursor.sessions : this.treeView.cursorTreeIndex(), delta);
-		search.current = next;
-		this.jumpToMatch(pane, matches[next]!);
-	}
-
-	/** Move the pane to match `index`: the sessions cursor, a tree row (unfolding what hides it), or the content line scrolled to the top. */
-	private jumpToMatch(pane: PaneId, index: number): void {
-		switch (pane) {
-			case "sessions":
-				this.setSessionsCursor(index);
-				return;
-			case "tree": {
-				const row = this.treeView.rows[index];
-				if (!row) return;
-				// 目标藏在折叠段里：展开它的祖先，右侧内容跟着高亮。
-				this.treeView.reveal(row.entryId);
-				this.placeTreeCursor(this.treeView.indexOf(row.entryId));
-				return;
-			}
-			case "content":
-				this.contentViewport.scrollTo(index);
-				return;
-		}
-	}
-
-	/**
-	 * What a pane paints for its search: the matches as indices into what it
-	 * renders (the tree pane lists the folded tree, so its matches are mapped
-	 * onto the visible rows), the current match and the header counts. For the
-	 * list panes the current match is the one the cursor is on, if any.
-	 */
-	private searchView(pane: PaneId): SearchView | undefined {
-		const search = this.state.search[pane];
-		if (!search) return undefined;
-		const terms = highlightTerms(parseSearchQuery(search.query));
-		const matches = this.matchesOf(pane, search);
-		const total = matches.length;
-		if (pane === "sessions") {
-			const pos = matches.indexOf(this.state.cursor.sessions);
-			return { terms, matches: new Set(matches), current: pos >= 0 ? this.state.cursor.sessions : undefined, position: pos + 1, total };
-		}
-		if (pane === "tree") {
-			const matched = new Set(matches.map((i) => this.treeView.rows[i]?.entryId));
-			const visible = new Set<number>();
-			this.treeView.visible.forEach((r, i) => {
-				if (matched.has(r.entryId)) visible.add(i);
-			});
-			const pos = matches.indexOf(this.treeView.cursorTreeIndex());
-			return { terms, matches: visible, current: pos >= 0 ? this.state.cursor.tree : undefined, position: pos + 1, total };
-		}
-		const current = search.current >= 0 ? matches[search.current] : undefined;
-		return { terms, matches: new Set(matches), current, position: search.current + 1, total };
-	}
-
-	/** Footer hints while a search is active: the keys of `search-next` / `search-prev` (global) and Esc. */
-	private searchHints(): KeyHint[] {
-		const out: KeyHint[] = [];
-		const next = labelsFor(this.keymap, "global", "search-next")[0];
-		const prev = labelsFor(this.keymap, "global", "search-prev")[0];
-		if (next) out.push([next, t("hint.searchNext")]);
-		if (prev) out.push([prev, t("hint.searchPrev")]);
-		out.push(["Esc", t("hint.searchClear")]);
-		return out;
-	}
-
-	// -----------------------------------------------------------------------
-	// Tree node under the cursor, tree reloads (y / T / Enter live in flows/tree-flows.ts)
+	// Tree node under the cursor, tree reloads, folding and filtering
 	// -----------------------------------------------------------------------
 
 	/** Tree row under the pane's cursor plus the file it belongs to, or undefined with a footer hint. */
@@ -1780,7 +1308,7 @@ export class LazyPanel implements Component, Focusable {
 			// 同一个会话：保留折叠状态（不再是段头的 id 会被 applyTreeFold 忽略）。
 			this.setTree(tree, this.state.treeFolded);
 			this.treeView.keepCursorOn(entryId);
-			if (this.treeDialog.isOpen) this.refreshTreeDialog(entryId);
+			if (this.treeDialog.isOpen) this.treeDialog.refresh(entryId);
 			await this.syncContentToTree();
 		} catch (err) {
 			this.setStatus(t("status.reloadTreeFailed", { error: (err as Error).message }), "error");
@@ -1801,10 +1329,6 @@ export class LazyPanel implements Component, Focusable {
 			await this.followSessionsCursor();
 		}
 	}
-
-	// -----------------------------------------------------------------------
-	// Tree folding (z)
-	// -----------------------------------------------------------------------
 
 	/**
 	 * z: fold / unfold the branch segment under the cursor. On a segment head the
@@ -1839,205 +1363,6 @@ export class LazyPanel implements Component, Focusable {
 		return target;
 	}
 
-	// -----------------------------------------------------------------------
-	// Tree dialog (a): the full tree in a big box
-	// -----------------------------------------------------------------------
-
-	/** a: show the whole tree of the loaded session with the cursor on the pane's node (same fold state as the pane). */
-	private openTreeDialog(): void {
-		if (!this.loadedSessionFile) {
-			this.setStatus(t("status.noSessionLoaded"));
-			return;
-		}
-		this.state.mode = "tree";
-		this.treeView.dropSuspendedFolds();
-		// 面板里的旧提示（比如"按 a 打开对话框"）到这里已经没用了，别留在对话框下面。
-		this.status = undefined;
-		const searchKey = labelsForFocus(this.keymap, TREE_DIALOG_SCOPE, "search")[0];
-		this.treeDialog.open({
-			// 刚打开时没有搜索，列出的行和小面板一样。
-			rows: this.treeView.visible,
-			folded: this.state.treeFolded,
-			initialIndex: this.state.cursor.tree,
-			filter: this.state.treeFilter,
-			hints: this.treeDialogHints(),
-			...(searchKey ? { searchKey } : {}),
-			onQueryChange: (q) => this.onDialogQueryChange(q),
-		});
-		this.treeDialog.focused = this._focused;
-		this.o.requestRender();
-	}
-
-	/**
-	 * Esc / q on the list: back to the pane with its cursor on the dialog's row —
-	 * unfolding whatever hides it, so a node found by searching stays selected
-	 * and the content pane shows it. The search ends with the dialog: the folds
-	 * from before it come back (then the chosen row is revealed).
-	 */
-	private closeTreeDialog(): void {
-		const row = this.treeDialog.selectedRow;
-		this.state.mode = "normal";
-		this.treeDialog.close();
-		this.treeDialog.focused = false;
-		// 搜索期间折叠是清空的：对话框一关搜索也就结束了，恢复搜索前的折叠状态（再展开选中行所在的段）。
-		this.treeView.resumeFolds();
-		if (row) this.treeView.reveal(row.entryId);
-		else this.treeView.refresh();
-		this.treeView.keepCursorOn(row?.entryId);
-		this.o.requestRender();
-		void this.syncContentToTree();
-	}
-
-	/** Footer hints of the dialog, from the resolved keymap (`/ search`, `d/t/u/l/a filter`…). */
-	private treeDialogHints(): KeyHint[] {
-		const out: KeyHint[] = [];
-		for (const group of TREE_DIALOG_FOOTER) {
-			const keys = group.flatMap((a) => labelsForFocus(this.keymap, TREE_DIALOG_SCOPE, a).slice(0, 1));
-			// Esc 关对话框是写死在 handleTreeDialogInput 里的（关闭键改绑 / 解绑也仍然生效），所以一并提示。
-			const shown = group.includes("tree-dialog-close") ? [...new Set(["Esc", ...keys])] : keys;
-			// 组里只要还有一个动作绑了键就显示，文字取组里第一个动作的。
-			if (shown.length === 0) continue;
-			out.push([compactKeys(shown), treeDialogHintText(group[0]!)]);
-		}
-		return out;
-	}
-
-	/**
-	 * Keys while the dialog is open: the search row takes them all while it is
-	 * focused (Esc there only hands them back to the list); otherwise Esc closes
-	 * and everything else goes through the keymap with the `tree-dialog` scope
-	 * in front (then `tree`, then `global`).
-	 */
-	private handleTreeDialogInput(data: string): void {
-		if (this.treeDialog.searchFocused) {
-			this.treeDialog.handleSearchInput(data);
-			return;
-		}
-		if (matchesKeyId(data, "escape")) {
-			if (this.keys.hasPending) this.keys.clear();
-			else this.closeTreeDialog();
-			return;
-		}
-		const result = this.keys.feed(TREE_DIALOG_SCOPE, data);
-		if (result.kind !== "action") return;
-		// 外层 scope 里在对话框中关掉的动作（切面板、退出面板、n/N…）直接吞掉。
-		if (result.scope !== TREE_DIALOG_SCOPE && isDisabledIn(TREE_DIALOG_SCOPE, result.action)) return;
-		this.dispatchInTreeDialog(result.action);
-	}
-
-	/** The dialog's actions: its own keys plus the tree pane's, acting on the dialog's cursor. */
-	private dispatchInTreeDialog(action: ActionId): void {
-		switch (action) {
-			case "move-down":
-				this.treeDialog.move(1);
-				return;
-			case "move-up":
-				this.treeDialog.move(-1);
-				return;
-			case "go-top":
-				this.treeDialog.moveTo(0);
-				return;
-			case "go-bottom":
-				this.treeDialog.moveTo(Number.MAX_SAFE_INTEGER);
-				return;
-			case "search":
-				this.treeDialog.focusSearch();
-				return;
-			case "tree-copy":
-				void copyTreeNode(this.flowHost, this.dialogTreeNode());
-				return;
-			case "tree-toggle-label-time":
-				this.toggleLabelTimestamps();
-				return;
-			case "tree-label":
-				openLabelInput(this.flowHost, this.dialogTreeNode());
-				return;
-			case "tree-restore":
-				restoreTreeNode(this.flowHost, this.dialogTreeNode());
-				return;
-			case "tree-fold":
-				this.dialogToggleFold();
-				return;
-			case "tree-filter-default":
-				void this.setTreeFilter("default");
-				return;
-			case "tree-filter-no-tools":
-				void this.toggleTreeFilter("no-tools");
-				return;
-			case "tree-filter-user":
-				void this.toggleTreeFilter("user-only");
-				return;
-			case "tree-filter-labeled":
-				void this.toggleTreeFilter("labeled");
-				return;
-			case "tree-filter-all":
-				void this.toggleTreeFilter("all");
-				return;
-			case "tree-dialog-close":
-				this.closeTreeDialog();
-				return;
-			default:
-				// 其余动作（比如 tree-open）在对话框里没有意义。
-				return;
-		}
-	}
-
-	/** The dialog's cursor row plus the loaded session, or undefined with a footer hint. */
-	private dialogTreeNode(): TreeTarget | undefined {
-		const row = this.treeDialog.selectedRow;
-		const file = this.loadedSessionFile;
-		if (!row || !file) {
-			this.setStatus(t("status.noTreeNode"));
-			return undefined;
-		}
-		return { file, row };
-	}
-
-	/** Rows of the dialog before folding: the tree, narrowed to the search matches (re-parented) while a query is active. */
-	private dialogBaseRows(): TreeRow[] {
-		const raw = this.treeDialog.searchQuery;
-		if (!raw) return this.treeView.rows;
-		const query = parseSearchQuery(raw);
-		return filterTreeRows(this.treeView.rows, (r) => matchTreeRow(r, query));
-	}
-
-	/** Recompute what the dialog lists (search → fold) and keep its cursor on `keepEntryId` or the nearest listed ancestor. */
-	private refreshTreeDialog(keepEntryId: string | undefined): void {
-		const rows = applyTreeFold(this.dialogBaseRows(), this.state.treeFolded);
-		this.treeDialog.setRows(rows, this.state.treeFolded, nearestListedIndex(rows, this.treeView.rows, keepEntryId));
-	}
-
-	/**
-	 * Live search: every keystroke in the search row lands here. Like pi's
-	 * /tree, a search clears the folds so every match is visible; the fold state
-	 * from before the search comes back once the query is empty again (or the
-	 * dialog closes).
-	 */
-	private onDialogQueryChange(query: string): void {
-		const keep = this.treeDialog.selectedRow?.entryId;
-		if (query) this.treeView.suspendFolds();
-		else this.treeView.resumeFolds();
-		this.treeView.refresh();
-		this.refreshTreeDialog(keep);
-	}
-
-	/**
-	 * z in the dialog: the pane's fold toggle on the shared fold state, with the
-	 * segment head looked up in the search-narrowed rows; the cursor lands on
-	 * that head.
-	 */
-	private dialogToggleFold(): void {
-		const row = this.treeDialog.selectedRow;
-		if (!row) {
-			this.setStatus(t("status.noTreeNode"));
-			return;
-		}
-		const target = this.toggleFold(this.dialogBaseRows(), row.entryId);
-		if (!target) return;
-		this.treeView.refresh();
-		this.refreshTreeDialog(target);
-	}
-
 	/** t / u / l / a: switch to `filter`, or back to default when it is already active (pi's toggles). */
 	private toggleTreeFilter(filter: TreeFilter): Promise<void> {
 		const current = this.pendingTreeFilter?.filter ?? this.state.treeFilter;
@@ -2070,7 +1395,7 @@ export class LazyPanel implements Component, Focusable {
 			this.state.listScroll.tree = null;
 			if (this.treeDialog.isOpen) {
 				this.treeDialog.setFilter(filter);
-				this.refreshTreeDialog(this.treeView.cursorRow()?.entryId);
+				this.treeDialog.refresh(this.treeView.cursorRow()?.entryId);
 			} else {
 				await this.syncContentToTree();
 			}
@@ -2084,7 +1409,7 @@ export class LazyPanel implements Component, Focusable {
 	}
 
 	// -----------------------------------------------------------------------
-	// Sessions pane: selection, sort, the info box, changelog (@) — the dialog flows live in flows/session-flows.ts
+	// Sessions pane: selection, sort, info/usage boxes, settings, running spinner
 	// -----------------------------------------------------------------------
 
 	/** Session row under the cursor, or undefined with a footer hint. */
@@ -2119,78 +1444,6 @@ export class LazyPanel implements Component, Focusable {
 		void readSettings(this.flowHost);
 	}
 
-	/** @: show pi's and this plugin's changelogs in a tabbed scrollable box. */
-	private async openChangelog(): Promise<void> {
-		if (!this.o.data.loadChangelog) {
-			this.setStatus(t("status.changelogUnavailable"));
-			return;
-		}
-		this.state.mode = "changelog";
-		this.status = undefined;
-		await this.loadChangelogSource(this.changelogDialog.activeSource);
-	}
-
-	/**
-	 * Load (or show from cache) one changelog tab. Rendering a large changelog is
-	 * synchronous and slow, so the first uncached load opens with a loading spinner
-	 * and yields a tick before handing the markdown to pi-tui's Markdown.
-	 */
-	private async loadChangelogSource(source: ChangelogSource): Promise<void> {
-		const load = this.o.data.loadChangelog;
-		if (!load) return;
-		const seq = ++this.changelogLoadSeq;
-		// 已经加载过：直接用缓存内容显示（渲染结果按来源 + 宽度缓存），秒开、不再显示加载中。
-		if (this.changelogMd.has(source)) {
-			this.stopChangelogSpinner();
-			this.changelogDialog.setContent(this.changelogMd.get(source) ?? undefined, source);
-			this.o.requestRender();
-			return;
-		}
-		// 首次加载该来源：Markdown 渲染整份 changelog（几千行）是同步的、比较慢。先画出"加载中"的弹窗
-		// （转方块 + 文案），让反馈在那次卡顿渲染之前先出现。
-		this.changelogDialog.openLoading(source);
-		this.startChangelogSpinner();
-		this.o.requestRender();
-		let pending = this.changelogInFlight.get(source);
-		if (!pending) {
-			pending = load(source);
-			this.changelogInFlight.set(source, pending);
-		}
-		let markdown: string | undefined;
-		try {
-			markdown = await pending;
-		} catch (err) {
-			if (this.changelogInFlight.get(source) === pending) this.changelogInFlight.delete(source);
-			if (this.disposed || seq !== this.changelogLoadSeq) return;
-			this.stopChangelogSpinner();
-			this.changelogDialog.close();
-			this.state.mode = this.baseMode();
-			this.setStatus(t("status.changelogFailed", { error: (err as Error).message }), "error");
-			return;
-		}
-		if (this.changelogInFlight.get(source) === pending) this.changelogInFlight.delete(source);
-		// 即使期间用户切走了标签或关掉了弹窗，已经读完的内容也落缓存，下次切回来直接秒开。
-		this.changelogMd.set(source, markdown ?? null);
-		// 先让"加载中"那一帧画出来，再做同步的重渲染（否则两次 requestRender 可能被合并，加载提示看不见）。
-		await new Promise((resolve) => setTimeout(resolve, 0));
-		// 加载期间用户可能已经切到另一个标签、关掉弹窗或退出了面板。
-		if (this.disposed || seq !== this.changelogLoadSeq || !this.changelogDialog.isOpen) {
-			if (seq === this.changelogLoadSeq) this.stopChangelogSpinner();
-			return;
-		}
-		this.stopChangelogSpinner();
-		this.changelogDialog.setContent(markdown, source);
-		this.o.requestRender();
-	}
-
-	private closeChangelog(): void {
-		this.changelogLoadSeq++;
-		this.stopChangelogSpinner();
-		this.changelogDialog.close();
-		this.state.mode = this.baseMode();
-		this.o.requestRender();
-	}
-
 	/**
 	 * Start the SESSIONS "running" spinner when pi's agent is busy in the current
 	 * session. Called on load and by the entry point when pi starts a run; the
@@ -2222,23 +1475,6 @@ export class LazyPanel implements Component, Focusable {
 		this.runningSpinner = undefined;
 	}
 
-	/** Rotate the changelog loading spinner one frame every SPINNER_INTERVAL_MS. */
-	private startChangelogSpinner(): void {
-		this.stopChangelogSpinner();
-		const timer = setInterval(() => {
-			this.changelogDialog.advanceSpinner();
-			this.o.requestRender();
-		}, SPINNER_INTERVAL_MS);
-		// unref：加载很快时不让这个定时器拖住进程（尤其是测试）。
-		timer.unref?.();
-		this.changelogSpinner = timer;
-	}
-
-	private stopChangelogSpinner(): void {
-		if (this.changelogSpinner) clearInterval(this.changelogSpinner);
-		this.changelogSpinner = undefined;
-	}
-
 	/** Rows a centered menu may show at once before it scrolls: leave room for borders + footer. */
 	private dialogMaxRows(): number {
 		return Math.max(1, this.o.getHeight() - 6);
@@ -2255,7 +1491,7 @@ export class LazyPanel implements Component, Focusable {
 		const idx = findSessionIndex(this.sessions, keep);
 		this.state.cursor.sessions = idx >= 0 ? idx : clamp(this.state.cursor.sessions, 0, Math.max(0, this.sessions.length - 1));
 		this.state.listScroll.sessions = null;
-		this.refreshSearch("sessions");
+		this.search.refresh("sessions");
 		this.setStatus(t("status.sort", { sort: t(`sort.${next}`) }));
 		this.o.requestRender();
 	}
@@ -2328,7 +1564,7 @@ export class LazyPanel implements Component, Focusable {
 		this.cancelPending();
 		this.settingsDialog.dispose();
 		this.keys.clear();
-		this.archiveSearchKeys.clear();
+		this.archiveDialog.clearKeys();
 		this.clearSessionLoad();
 		this.o.onClose();
 	}
@@ -2337,10 +1573,10 @@ export class LazyPanel implements Component, Focusable {
 		this.disposed = true;
 		this.cancelPending();
 		this.settingsDialog.dispose();
-		this.stopChangelogSpinner();
+		this.changelog.dispose();
 		this.stopRunningSpinner();
 		this.keys.clear();
-		this.archiveSearchKeys.clear();
+		this.archiveDialog.clearKeys();
 		this.clearSessionLoad();
 		this.o.onDispose?.();
 	}
@@ -2362,7 +1598,7 @@ export class LazyPanel implements Component, Focusable {
 	 */
 	invalidate(): void {
 		this.contentViewport.invalidate();
-		this.changelogDialog.invalidate();
+		this.changelog.invalidate();
 	}
 
 	// -----------------------------------------------------------------------
@@ -2375,8 +1611,8 @@ export class LazyPanel implements Component, Focusable {
 		const { leftW, rightW, bodyH, sessionsH, treeH } = panelGeometry(width, height, this.ratio);
 		const { theme } = this.o;
 		const selectedSession = this.sessions[this.state.cursor.sessions];
-		const sessionsSearch = this.searchView("sessions");
-		const treeSearch = this.searchView("tree");
+		const sessionsSearch = this.search.view("sessions");
+		const treeSearch = this.search.view("tree");
 		// 列表窗口的首行：滚轮滚动时用独立偏移，否则按光标居中（和 hitTarget 一致）。
 		const visibleRows = listVisibleRows(height);
 
@@ -2422,7 +1658,7 @@ export class LazyPanel implements Component, Focusable {
 
 		// 先排版（缓存按宽度失效），CONTENT 的搜索结果跟着这份排版算。
 		const layout = this.contentViewport.layoutFor(rightW - 2, bodyH - 2);
-		const contentSearch = this.searchView("content");
+		const contentSearch = this.search.view("content");
 		const right = renderContentPane(
 			{
 				blocks: this.contentViewport.blocks,
@@ -2450,7 +1686,7 @@ export class LazyPanel implements Component, Focusable {
 	/** Footer row: search bar while typing, the open dialog's keys, the search status of the focused pane, otherwise hints. */
 	private renderBottom(width: number): string {
 		if (this.state.mode === "search") {
-			return this.searchBar.render(width)[0] ?? "";
+			return this.search.renderBar(width);
 		}
 		const footer = {
 			mode: this.state.mode,
@@ -2461,7 +1697,7 @@ export class LazyPanel implements Component, Focusable {
 			// 版本号常驻在 footer 最右侧（搜索状态行除外）。
 			...(this.o.version ? { version: this.o.version } : {}),
 		};
-		const keys = this.archiveDialog.isOpen ? this.archiveSearchKeys : this.keys;
+		const keys = this.archiveDialog.isOpen ? this.archiveDialog.searchKeys : this.keys;
 		const pendingHint = keys.hasPending ? t("status.pending", { keys: keys.pendingKeys }) : undefined;
 		const status = pendingHint ?? this.status;
 		// 待续按键只是提示；其余沿用 setStatus 时给的语气。
@@ -2479,10 +1715,10 @@ export class LazyPanel implements Component, Focusable {
 		}
 		// 当前面板有搜索生效：显示关键字、位置 / 数量和 n / N / Esc 提示（别的面板的搜索不显示）。
 		const search = this.state.search[this.state.focus];
-		const view = search ? this.searchView(this.state.focus) : undefined;
+		const view = search ? this.search.view(this.state.focus) : undefined;
 		if (search && view) {
 			return renderSearchStatus(
-				{ query: search.query, position: view.position, total: view.total, hints: this.searchHints(), theme: this.o.theme, ...(status ? { status, statusTone } : {}) },
+				{ query: search.query, position: view.position, total: view.total, hints: this.search.hints(), theme: this.o.theme, ...(status ? { status, statusTone } : {}) },
 				width,
 			);
 		}

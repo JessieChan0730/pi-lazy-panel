@@ -23,19 +23,15 @@ import {
 	copyLastReply,
 	copyText,
 	deleteSession,
-	exportSession,
-	exportTarget,
 	forkSession,
-	importProblem,
-	importSession,
 	isCurrentSession,
 	newSession,
-	radiusAuthenticated,
 	renameSession,
 	resumeSession,
-	shareSession,
 } from "./actions/session-actions.ts";
 import { loginRadius, logoutRadius, openExternalUrl } from "./actions/radius-auth.ts";
+import { radiusAuthenticated, shareSession } from "./actions/share-actions.ts";
+import { exportSession, exportTarget, importProblem, importSession } from "./actions/transfer-actions.ts";
 import { copyNodeText, labelNode, restoreNode } from "./actions/tree-actions.ts";
 import { loadConfig, loadConfigSync, readConfigSnapshot, saveConfigPatch } from "./config/config.ts";
 import { loadSessionFileState, updateSessionFileState } from "./config/archive.ts";
