@@ -83,3 +83,6 @@ export const RUNNING_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", 
 
 /** How fast the running marker advances one frame (pi-tui Loader's default). */
 export const RUNNING_INTERVAL_MS = 80;
+
+/** How often an open panel rescans other pi processes' running-session files. */
+export const RUNNING_POLL_INTERVAL_MS = 1000;

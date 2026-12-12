@@ -39,7 +39,7 @@ import type { Component, Focusable, TuiMouseEvent, TuiMouseEventResult } from "@
 import type { ResolvedConfig } from "../config/config.ts";
 import { DEFAULT_KEYMAP, FOCUS_ACTIONS, paneTitleText } from "../config/keymap.ts";
 import { type Binding, compileKeymap, labelsFor, labelsForFocus, matchesKeyId, resolveKeys } from "../config/keys.ts";
-import { DEFAULT_OPEN_SHORTCUT, LEFT_COLUMN_RATIO, PANE_IDS, RUNNING_INTERVAL_MS, SESSION_SORT_MODES } from "../constants.ts";
+import { DEFAULT_OPEN_SHORTCUT, LEFT_COLUMN_RATIO, PANE_IDS, RUNNING_INTERVAL_MS, RUNNING_POLL_INTERVAL_MS, SESSION_SORT_MODES } from "../constants.ts";
 import { findSessionIndex, sortSessions } from "../data/sessions.ts";
 import { defaultFolded, nearestListedIndex } from "../data/tree-fold.ts";
 import { t } from "../i18n/index.ts";
@@ -234,8 +234,14 @@ export class LazyPanel implements Component, Focusable {
 	private readonly overlays: Overlay[];
 	/** `overlays` in drawing order: the base layer (the tree dialog) first, then the rest in list order. */
 	private readonly overlaysBottomUp: Overlay[];
-	/** Ticker behind the SESSIONS "running" spinner; it only exists while pi's agent is busy in the current session. */
+	/** Ticker behind the SESSIONS "running" spinner; active while any session (local or external) is running. */
 	private runningSpinner: ReturnType<typeof setInterval> | undefined;
+	/** Periodic cross-terminal poll while the panel is open (only when `listRunningSessions` is injected). */
+	private runningPoll: ReturnType<typeof setInterval> | undefined;
+	/** Normalized keys of session files currently running in other pi processes. */
+	private externalRunningFiles = new Set<string>();
+	/** Whether this pi process is currently busy in `currentSessionFile`. */
+	private localRunning = false;
 	/** Frame of that spinner (see `SessionsPaneProps.runningFrame`). */
 	private runningFrame = 0;
 	/** True while an Enter action is waiting for pi (keys are ignored, the panel is hidden). */
@@ -491,6 +497,7 @@ export class LazyPanel implements Component, Focusable {
 	/** Load sessions, then the tree + content for the cursor session. */
 	async load(): Promise<void> {
 		this.syncActivity();
+		this.startRunningPoll();
 		this.setStatus(t("status.loadingSessions"));
 		// 首次加载：光标落到 pi 当前打开的会话上（新会话还没列出来时就留在第一行）。
 		// 之后 C / A 切范围重新加载时不再定位，光标照旧回到顶部。
@@ -1445,27 +1452,73 @@ export class LazyPanel implements Component, Focusable {
 	}
 
 	/**
-	 * Start the SESSIONS "running" spinner when pi's agent is busy in the current
-	 * session. Called on load and by the entry point when pi starts a run; the
-	 * ticker stops itself once pi is idle again.
+	 * Sync local and cross-terminal running session state and drive the SESSIONS
+	 * spinner whenever at least one session is busy. Called on load, on pi's
+	 * `agent_start` / `agent_settled` events, and on the periodic cross-terminal poll.
 	 *
-	 * 面板开着的时候 agent 可能开始 / 结束：开始由入口转发 pi 的 agent_start，结束由定时器
-	 * 每一帧自己查 isAgentIdle（不依赖结束事件，标记不会一直挂着）。
+	 * 本进程状态由 isAgentIdle 即时给出（每帧检查），其他终端的运行态由 listRunningSessions
+	 * 低频轮询刷新；只要有任意会话在运行就驱动转圈，全部空闲后停掉 80ms 动画定时器。
 	 */
 	syncActivity(): void {
-		if (this.disposed || this.runningSpinner || !this.agentRunning()) return;
-		const timer = setInterval(() => {
-			this.runningFrame++;
-			if (!this.agentRunning()) this.stopRunningSpinner();
-			this.o.requestRender();
-		}, RUNNING_INTERVAL_MS);
-		// unref：不让这个定时器拖住进程（尤其是测试）。
-		timer.unref?.();
-		this.runningSpinner = timer;
-		this.o.requestRender();
+		if (this.disposed) return;
+		const previous = this.activeRunningFiles();
+		this.localRunning = this.agentRunning();
+		this.externalRunningFiles = this.readExternalRunning();
+		const next = this.activeRunningFiles();
+		const changed = !sameStringSet(previous, next);
+		if (next.size > 0) {
+			const started = !this.runningSpinner;
+			if (started) {
+				const timer = setInterval(() => {
+					this.runningFrame++;
+					this.localRunning = this.agentRunning();
+					if (!this.localRunning && this.externalRunningFiles.size === 0) this.stopRunningSpinner();
+					this.o.requestRender();
+				}, RUNNING_INTERVAL_MS);
+				// unref：不让这个定时器拖住进程（尤其是测试）。
+				timer.unref?.();
+				this.runningSpinner = timer;
+			}
+			if (started || changed) this.o.requestRender();
+		} else {
+			const hadSpinner = this.runningSpinner !== undefined;
+			this.stopRunningSpinner();
+			if (hadSpinner || changed) this.o.requestRender();
+		}
 	}
 
-	/** True while pi is working in the session it has open (the only session whose activity this process knows). */
+	/** Poll other pi processes' running markers while the panel is open. */
+	private startRunningPoll(): void {
+		if (this.disposed || this.runningPoll || !this.o.data.listRunningSessions) return;
+		const timer = setInterval(() => {
+			this.syncActivity();
+		}, RUNNING_POLL_INTERVAL_MS);
+		timer.unref?.();
+		this.runningPoll = timer;
+	}
+
+	/** Read running session keys written by other pi processes (never throws into the UI loop). */
+	private readExternalRunning(): Set<string> {
+		const files = new Set<string>();
+		if (!this.o.data.listRunningSessions) return files;
+		try {
+			for (const file of this.o.data.listRunningSessions()) files.add(sessionFileKey(file));
+		} catch {
+			// 跨终端状态读取失败时返回空集，不影响面板正常使用。
+		}
+		return files;
+	}
+
+	/** Union of external running sessions and this process's live running session. */
+	private activeRunningFiles(): Set<string> {
+		const files = new Set<string>(this.externalRunningFiles);
+		if (this.localRunning && this.currentSessionFile !== undefined) {
+			files.add(sessionFileKey(this.currentSessionFile));
+		}
+		return files;
+	}
+
+	/** True while pi is working in the session it has open. */
 	private agentRunning(): boolean {
 		return this.currentSessionFile !== undefined && this.o.data.isAgentIdle?.() === false;
 	}
@@ -1473,6 +1526,12 @@ export class LazyPanel implements Component, Focusable {
 	private stopRunningSpinner(): void {
 		if (this.runningSpinner) clearInterval(this.runningSpinner);
 		this.runningSpinner = undefined;
+	}
+
+	private stopActivityTimers(): void {
+		this.stopRunningSpinner();
+		if (this.runningPoll) clearInterval(this.runningPoll);
+		this.runningPoll = undefined;
 	}
 
 	/** Rows a centered menu may show at once before it scrolls: leave room for borders + footer. */
@@ -1563,6 +1622,7 @@ export class LazyPanel implements Component, Focusable {
 		this.disposed = true;
 		this.cancelPending();
 		this.settingsDialog.dispose();
+		this.stopActivityTimers();
 		this.keys.clear();
 		this.archiveDialog.clearKeys();
 		this.clearSessionLoad();
@@ -1574,7 +1634,7 @@ export class LazyPanel implements Component, Focusable {
 		this.cancelPending();
 		this.settingsDialog.dispose();
 		this.changelog.dispose();
-		this.stopRunningSpinner();
+		this.stopActivityTimers();
 		this.keys.clear();
 		this.archiveDialog.clearKeys();
 		this.clearSessionLoad();
@@ -1616,6 +1676,7 @@ export class LazyPanel implements Component, Focusable {
 		// 列表窗口的首行：滚轮滚动时用独立偏移，否则按光标居中（和 hitTarget 一致）。
 		const visibleRows = listVisibleRows(height);
 
+		const runningFiles = this.activeRunningFiles();
 		const left = [
 			...renderSessionsPane(
 				{
@@ -1631,7 +1692,7 @@ export class LazyPanel implements Component, Focusable {
 					title: this.paneTitle("sessions"),
 					theme,
 					...(this.currentSessionFile ? { currentFile: this.currentSessionFile } : {}),
-					...(this.runningSpinner ? { runningFrame: this.runningFrame } : {}),
+					...(runningFiles.size > 0 && this.runningSpinner ? { runningFiles, runningFrame: this.runningFrame } : {}),
 					...(sessionsSearch ? { search: sessionsSearch } : {}),
 				},
 				leftW,
@@ -1762,4 +1823,10 @@ function widgetOverlay(widget: {
 		draw: (lines, width) => widget.overlay(lines, width),
 		hints: () => widget.hints,
 	};
+}
+
+function sameStringSet(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
+	if (a.size !== b.size) return false;
+	for (const item of a) if (!b.has(item)) return false;
+	return true;
 }

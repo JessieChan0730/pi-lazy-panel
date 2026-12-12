@@ -36,6 +36,7 @@ import { copyNodeText, labelNode, restoreNode } from "./actions/tree-actions.ts"
 import { loadConfig, loadConfigSync, readConfigSnapshot, saveConfigPatch } from "./config/config.ts";
 import { loadSessionFileState, updateSessionFileState } from "./config/archive.ts";
 import { loadPiSettings } from "./config/pi-settings.ts";
+import { createRunningSessionTracker, listRunningSessions, type RunningSessionTracker } from "./config/running-sessions.ts";
 import { COMMAND_NAME } from "./constants.ts";
 import { loadChangelog, loadPluginChangelog } from "./data/changelog.ts";
 import { loadContent, loadForkPoints, loadSessionInfo } from "./data/content.ts";
@@ -69,15 +70,6 @@ function activeToolSchemas(pi: ExtensionAPI): Array<{ name: string; description:
 		.map((tool) => ({ name: tool.name, description: tool.description, parameters: tool.parameters }));
 }
 
-/** 面板同一时间只开一个：快捷键连按 / 命令重复触发时忽略后来的请求。 */
-let panelOpen = false;
-
-/**
- * 当前打开的面板。pi 的事件订阅取消不了（`pi.on` 没有返回值），所以只在扩展工厂里注册一次，
- * 事件来了再转发给它；面板关掉后置空。
- */
-let activePanel: LazyPanel | undefined;
-
 /**
  * Open the full-screen panel — the body of the `/lazy-panel` command.
  *
@@ -85,19 +77,31 @@ let activePanel: LazyPanel | undefined;
  * it through `pi.sendUserMessage` (see `registerOpenShortcut`): only the
  * command path hands a handler the session control methods the panel needs.
  */
-async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: string): Promise<void> {
+async function openPanel(
+	pi: ExtensionAPI,
+	ctx: ExtensionCommandContext,
+	args: string,
+	runningTracker: RunningSessionTracker,
+	setActivePanel: (panel: LazyPanel | undefined) => void,
+): Promise<void> {
 	// 按系统语言初始化 i18n（一次会话内固定），之后所有 UI 文案走 t()。
 	initI18n();
 	if (ctx.mode !== "tui") {
 		ctx.ui.notify(t("notify.tuiOnly", { command: COMMAND_NAME }), "warning");
 		return;
 	}
-	const config = await loadConfig(getAgentDir());
+	const agentDir = getAgentDir();
+	const currentFile = ctx.sessionManager.getSessionFile();
+	// 面板打开时本终端已经在运行的话（如重载前启动），补写一次运行态文件让其他终端可见。
+	if (currentFile && typeof ctx.isIdle === "function" && !ctx.isIdle()) {
+		runningTracker.markRunning(agentDir, currentFile);
+	}
+	const config = await loadConfig(agentDir);
 	// 用户配置里的 locale（en / zh）覆盖系统语言；没配就沿用上面按系统语言检测的结果。t() 在渲染时才调用，这里切换后面板 UI 即用新语言。
 	if (config.locale) initI18n(config.locale);
 	// pi 自己的 branchSummary.skipPrompt 打开时，TREE Enter 和内置 /tree 一样不弹摘要菜单；
 	// treeFilterMode 是内置 /tree 的默认过滤，面板的 TREE 也从它开始。
-	const piSettings = loadPiSettings(ctx.cwd, getAgentDir(), ctx.isProjectTrusted());
+	const piSettings = loadPiSettings(ctx.cwd, agentDir, ctx.isProjectTrusted());
 	// 单次面板打开期间复用 SessionManager：当前会话直读 pi 内存里的 ctx.sessionManager，
 	// 其他历史会话按 (mtimeMs, size) 做小容量 LRU 缓存，避免 TREE / CONTENT / 过滤 / 详情重复解析同一文件。
 	const sessions = createSessionCache({ live: ctx.sessionManager });
@@ -110,7 +114,9 @@ async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: s
 	};
 	const data: DataSource = {
 		isAgentIdle: () => ctx.isIdle(),
-		loadSessionState: async () => loadSessionFileState(getAgentDir()),
+		// 本进程运行态直接由 isAgentIdle 实时判断，这里只读其他 pi 进程的登记文件（排除本实例自己的文件）。
+		listRunningSessions: () => listRunningSessions(agentDir, { excludeInstanceId: runningTracker.instanceId }),
+		loadSessionState: async () => loadSessionFileState(agentDir),
 		listSessions: async (scope, sort, pinned, filter) => sortSessions(filterSessions(await listSessions({ cwd: ctx.cwd, scope }), filter), sort, pinned),
 		// 归档框读取所有目录的归档行（不受 C/A 范围限制），打开时默认只看当前项目，`p` 可切到所有项目。
 		// 没有归档时直接返回，不扫全库。
@@ -202,7 +208,6 @@ async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: s
 	let disableMouse: (() => void) | undefined;
 	// 设了 LAZY_PANEL_KEY_LOG 才生效：把原始按键 dump 到文件，排查终端键位编码用。
 	let disableKeyLog: (() => void) | undefined;
-	const currentFile = ctx.sessionManager.getSessionFile();
 	const version = extensionVersion();
 
 	await ctx.ui.custom<void>(
@@ -271,7 +276,7 @@ async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: s
 			// 由 attachMouse 自己开 SGR 上报并解析（fullscreen 下是 no-op）。
 			disableMouse = attachMouse(tui, panel);
 			disableKeyLog = attachKeyLog(tui);
-			activePanel = panel;
+			setActivePanel(panel);
 			if (args.trim() === "settings") panel.openSettings();
 			void panel.load();
 			return panel;
@@ -284,7 +289,7 @@ async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: s
 			onHandle: (handle) => onOverlayHandle?.(handle),
 		},
 	);
-	activePanel = undefined;
+	setActivePanel(undefined);
 	// 面板关闭后恢复终端自己的滚动 / 选择。
 	disableMouse?.();
 	disableKeyLog?.();
@@ -333,15 +338,38 @@ export function registerOpenShortcut(pi: ShortcutHost, shortcut: string | null, 
 	});
 }
 
+/** 从事件上下文里安全读取会话文件路径（测试里的最小桩可能不带 sessionManager）。 */
+function eventSessionFile(ctx: unknown): string | undefined {
+	if (typeof ctx !== "object" || ctx === null || !("sessionManager" in ctx)) return undefined;
+	const manager = (ctx as { sessionManager?: { getSessionFile?: () => string | undefined } }).sessionManager;
+	return typeof manager?.getSessionFile === "function" ? manager.getSessionFile() : undefined;
+}
+
 export default function (pi: ExtensionAPI, entryPath = fileURLToPath(import.meta.url)) {
 	// 按系统语言初始化 i18n（命令描述和快捷键描述在注册时就要用到）。
 	initI18n();
 	// 快捷键必须在扩展工厂里同步注册；配置文件也只在这里同步读一次（改键后 /reload 生效）。
 	registerOpenShortcut(pi, loadConfigSync(getAgentDir()).openShortcut, entryPath);
-	// 面板开着时 agent 开始跑（排队的后续消息等）：让 SESSIONS 里当前会话那一行转起来。
-	// 结束不用订阅，面板的定时器自己会查 isAgentIdle 并停下。
-	pi.on("agent_start", () => {
+	// 面板同一时间只开一个：快捷键连按 / 命令重复触发时忽略后来的请求。
+	let panelOpen = false;
+	// 当前打开的面板：pi 的事件订阅取消不了，所以只在扩展工厂里注册一次，事件来了再转发给它。
+	let activePanel: LazyPanel | undefined;
+	// 本实例的跨终端运行态登记器：工厂期零 I/O / 零监听，仅在 agent 运行期间写/删独立文件。
+	const runningTracker = createRunningSessionTracker();
+
+	pi.on("agent_start", (_event, ctx) => {
+		runningTracker.markRunning(getAgentDir(), eventSessionFile(ctx));
 		activePanel?.syncActivity();
+	});
+	pi.on("turn_start", (_event, ctx) => {
+		runningTracker.touch(getAgentDir(), eventSessionFile(ctx));
+	});
+	pi.on("agent_settled", () => {
+		runningTracker.clearRunning();
+		activePanel?.syncActivity();
+	});
+	pi.on("session_shutdown", () => {
+		runningTracker.clearRunning();
 	});
 	pi.registerCommand(COMMAND_NAME, {
 		description: t("command.description"),
@@ -350,7 +378,9 @@ export default function (pi: ExtensionAPI, entryPath = fileURLToPath(import.meta
 			if (panelOpen) return;
 			panelOpen = true;
 			try {
-				await openPanel(pi, ctx, args);
+				await openPanel(pi, ctx, args, runningTracker, (panel) => {
+					activePanel = panel;
+				});
 			} finally {
 				panelOpen = false;
 			}
