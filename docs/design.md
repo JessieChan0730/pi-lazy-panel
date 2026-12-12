@@ -38,7 +38,7 @@
 
 - ~~打开时 SESSIONS 光标自动落到 pi 当前打开的会话上，TREE / CONTENT 随之显示当前对话；新对话（还没有会话文件或还没列出来）则选中第一行~~（2026-09-22 完成；C / A 切换范围后仍回到顶部）
 
-- ~~当前会话正在跑时，SESSIONS 里那一行要看得出来~~（2026-11-11 完成：标题后的 `(current)` 换成点阵转圈 + `running`（`⠋ running` / `⠋ 运行中`）。转圈就是 pi 自己 Working… 的那一套（pi-tui Loader 的 `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`，80ms 一帧，`RUNNING_FRAMES`），看着是同一件事；转圈着 accent 色，文字是不加粗的 muted（光标行上提亮成 text），标题颜色不变。最初用的是 changelog 的旋转方块 + 加粗 warning 色，太重，弃用。空闲后退回 `(current)`。面板窄到带上文字后标题不足 12 列时只留转圈。只标 pi 当前打开的会话：`ctx.isIdle()` 只知道本进程，别的 pi 窗口里跑的会话不标。开始靠入口订阅的 `agent_start` 转发给面板，结束由面板的定时器每帧查 `isAgentIdle` 自己停，空闲时不轮询）
+- ~~运行中的会话，SESSIONS 里那一行要看得出来~~（2026-11-11 初版；2026-12-12 升级为跨终端同步 + 方案 A 展示：第一行始终保留当前终端的 `(current)` / `（当前）`，不再与运行态互相覆盖；运行态解耦到第二行开头显示点阵转圈 + `running`（`⠋ running · 详情` / `⠋ 运行中 · 详情`）。转圈与 pi 自己 Working… 同款（`RUNNING_FRAMES`，80ms 一帧），转圈着 accent 色，文字是不加粗的 muted（光标行上提亮成 text），标题颜色不变；第二行极窄放不下文字时退回只留转圈。跨终端同步通过 `~/.pi/agent/lazy-panel-running/` 下每进程独立文件 `run-<pid>-<instanceId>.json` 实现（`agent_start` 写入、`turn_start` 刷新时间戳、`agent_settled` / `session_shutdown` / 进程退出清理），读取时同主机探测 PID 存活并清理僵尸文件、跨主机按超时兜底；本终端仍直读 `ctx.isIdle()`，面板打开期间每 1 秒轮询其他终端状态，关闭立即停表）
 
 ## 快捷键操作
 
