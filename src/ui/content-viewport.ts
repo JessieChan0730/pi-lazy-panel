@@ -19,7 +19,7 @@ import { matchesTokens, parseSearchQuery, searchTokens } from "../data/search.ts
 import { currentLocale, type Locale } from "../i18n/index.ts";
 import type { ContentBlock } from "../types.ts";
 import { clamp, indicesWhere } from "../utils/indices.ts";
-import { type ContentLayout, layoutContent, maxScroll } from "./panes/content-pane.ts";
+import { applyContentHighlight, type ContentLayout, layoutContent, maxScroll } from "./panes/content-pane.ts";
 import type { PanelState } from "./state.ts";
 
 export interface ContentViewportOptions {
@@ -34,8 +34,14 @@ export class ContentViewport {
 	private _blocks: ContentBlock[] = [];
 	/** Leaf entry the current branch ends at (undefined = the session's own leaf). */
 	private _leaf: string | undefined;
-	/** Layout cache keyed by blocks identity / width / highlight / UI language. */
-	private cache: { blocks: ContentBlock[]; inner: number; highlight: string | undefined; locale: Locale; layout: ContentLayout } | undefined;
+	/**
+	 * Base (unhighlighted) layout cache keyed by blocks identity / width / UI language.
+	 * Highlight changes patch only the single header line on top of this cache so moving
+	 * the TREE cursor never re-runs Markdown rendering for the whole conversation.
+	 */
+	private baseCache: { blocks: ContentBlock[]; inner: number; locale: Locale; layout: ContentLayout } | undefined;
+	/** Highlighted view derived from `baseCache` for the current `contentHighlight`. */
+	private viewCache: { base: ContentLayout; highlight: string | undefined; layout: ContentLayout } | undefined;
 	/** Viewport size as of the last render, used to clamp scrolling. */
 	private view = { inner: 60, visible: 10 };
 	/**
@@ -45,8 +51,8 @@ export class ContentViewport {
 	 * it and the view snaps back to the last-full-page clamp.
 	 */
 	private centered = false;
-	/** Matching body lines per layout and query (the layout changes with the width, so the matches follow it). */
-	private searchCache: { layout: ContentLayout; query: string; matches: number[] } | undefined;
+	/** Matching body lines per base layout and query (independent of highlight; recomputed on width / block change). */
+	private searchCache: { base: ContentLayout; query: string; matches: number[] } | undefined;
 
 	constructor(private readonly o: ContentViewportOptions) {}
 
@@ -64,7 +70,9 @@ export class ContentViewport {
 	setBlocks(blocks: ContentBlock[], leaf: string | undefined): void {
 		this._blocks = blocks;
 		this._leaf = leaf;
-		this.cache = undefined;
+		this.baseCache = undefined;
+		this.viewCache = undefined;
+		this.searchCache = undefined;
 	}
 
 	/**
@@ -73,26 +81,38 @@ export class ContentViewport {
 	 * width / highlight keys of the caches do not move but every color does.
 	 */
 	invalidate(): void {
-		this.cache = undefined;
+		this.baseCache = undefined;
+		this.viewCache = undefined;
 		this.searchCache = undefined;
 	}
 
 	/**
-	 * Cached layout of the blocks for the last rendered width.
+	 * Cached unhighlighted layout of the blocks for the last rendered width.
 	 *
 	 * The active UI language is part of the key because the layout bakes in
 	 * localized text (the YOU / ASSISTANT headers): switching the language has to
 	 * re-lay out, and leaving it alone must not (a settings save rebuilds nothing).
 	 * A theme switch moves no key at all, so it goes through `invalidate()`.
 	 */
-	layout(): ContentLayout {
+	private baseLayout(): ContentLayout {
 		const { inner } = this.view;
-		const highlight = this.o.state.contentHighlight;
 		const locale = currentLocale();
-		const c = this.cache;
-		if (c && c.blocks === this._blocks && c.inner === inner && c.highlight === highlight && c.locale === locale) return c.layout;
-		const layout = layoutContent(this._blocks, inner, this.o.theme, highlight);
-		this.cache = { blocks: this._blocks, inner, highlight, locale, layout };
+		const c = this.baseCache;
+		if (c && c.blocks === this._blocks && c.inner === inner && c.locale === locale) return c.layout;
+		const layout = layoutContent(this._blocks, inner, this.o.theme);
+		this.baseCache = { blocks: this._blocks, inner, locale, layout };
+		this.viewCache = undefined;
+		return layout;
+	}
+
+	/** Cached layout of the blocks with the current highlight painted on top. */
+	layout(): ContentLayout {
+		const base = this.baseLayout();
+		const highlight = this.o.state.contentHighlight;
+		const v = this.viewCache;
+		if (v && v.base === base && v.highlight === highlight) return v.layout;
+		const layout = applyContentHighlight(base, this._blocks, this.view.inner, this.o.theme, highlight);
+		this.viewCache = { base, highlight, layout };
 		return layout;
 	}
 
@@ -161,22 +181,22 @@ export class ContentViewport {
 
 	/**
 	 * Body lines of the current layout matching `query` (free text only: every
-	 * token on the line, qualifiers mean nothing here). Cached per layout, so a
-	 * resize (which re-wraps the lines) recomputes them.
+	 * token on the line, qualifiers mean nothing here). Cached per base layout
+	 * (independent of highlight), so moving the TREE cursor keeps the search cache warm.
 	 */
 	matches(query: string): number[] {
-		const layout = this.layout();
+		const base = this.baseLayout();
 		const c = this.searchCache;
-		if (c && c.layout === layout && c.query === query) return c.matches;
+		if (c && c.base === base && c.query === query) return c.matches;
 		const tokens = searchTokens(parseSearchQuery(query));
 		const matches = tokens.length
-			? indicesWhere(layout.lines, (line, i) => layout.searchable[i] === true && matchesTokens(stripTerminalSequences(line), tokens))
+			? indicesWhere(base.lines, (line, i) => base.searchable[i] === true && matchesTokens(stripTerminalSequences(line), tokens))
 			: [];
-		this.searchCache = { layout, query, matches };
+		this.searchCache = { base, query, matches };
 		return matches;
 	}
 
 	private maxScroll(): number {
-		return maxScroll(this.layout().lines.length, this.view.visible);
+		return maxScroll(this.baseLayout().lines.length, this.view.visible);
 	}
 }

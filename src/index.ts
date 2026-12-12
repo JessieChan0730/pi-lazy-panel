@@ -14,7 +14,7 @@
 
 import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { KeyId, OverlayHandle } from "@earendil-works/pi-tui";
-import { readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -23,19 +23,15 @@ import {
 	copyLastReply,
 	copyText,
 	deleteSession,
-	exportSession,
-	exportTarget,
 	forkSession,
-	importProblem,
-	importSession,
 	isCurrentSession,
 	newSession,
-	radiusAuthenticated,
 	renameSession,
 	resumeSession,
-	shareSession,
 } from "./actions/session-actions.ts";
 import { loginRadius, logoutRadius, openExternalUrl } from "./actions/radius-auth.ts";
+import { radiusAuthenticated, shareSession } from "./actions/share-actions.ts";
+import { exportSession, exportTarget, importProblem, importSession } from "./actions/transfer-actions.ts";
 import { copyNodeText, labelNode, restoreNode } from "./actions/tree-actions.ts";
 import { loadConfig, loadConfigSync, readConfigSnapshot, saveConfigPatch } from "./config/config.ts";
 import { loadSessionFileState, updateSessionFileState } from "./config/archive.ts";
@@ -46,7 +42,7 @@ import { loadContent, loadForkPoints, loadSessionInfo } from "./data/content.ts"
 import { loadContextUsage } from "./data/context-usage.ts";
 import { initI18n, t } from "./i18n/index.ts";
 import { filterSessions, listArchivedSessions as loadArchivedSessions, listSessions, sortSessions } from "./data/sessions.ts";
-import { applyTreeFilter, loadTree } from "./data/tree.ts";
+import { createSessionCache } from "./data/session-cache.ts";
 import { LazyPanel } from "./ui/app.ts";
 import type { ActionSource, DataSource } from "./ui/ports.ts";
 import { attachKeyLog } from "./ui/key-log.ts";
@@ -102,6 +98,16 @@ async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: s
 	// pi 自己的 branchSummary.skipPrompt 打开时，TREE Enter 和内置 /tree 一样不弹摘要菜单；
 	// treeFilterMode 是内置 /tree 的默认过滤，面板的 TREE 也从它开始。
 	const piSettings = loadPiSettings(ctx.cwd, getAgentDir(), ctx.isProjectTrusted());
+	// 单次面板打开期间复用 SessionManager：当前会话直读 pi 内存里的 ctx.sessionManager，
+	// 其他历史会话按 (mtimeMs, size) 做小容量 LRU 缓存，避免 TREE / CONTENT / 过滤 / 详情重复解析同一文件。
+	const sessions = createSessionCache({ live: ctx.sessionManager });
+	const tryGetSession = (file: string) => {
+		try {
+			return sessions.get(file);
+		} catch {
+			return undefined;
+		}
+	};
 	const data: DataSource = {
 		isAgentIdle: () => ctx.isIdle(),
 		loadSessionState: async () => loadSessionFileState(getAgentDir()),
@@ -109,36 +115,55 @@ async function openPanel(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: s
 		// 归档框读取所有目录的归档行（不受 C/A 范围限制），打开时默认只看当前项目，`p` 可切到所有项目。
 		// 没有归档时直接返回，不扫全库。
 		listArchivedSessions: async (archived) => sortSessions(await loadArchivedSessions(archived), "recent"),
-		loadTree: async (file, filter) => applyTreeFilter(await loadTree(file), filter),
+		loadTree: (file, filter) => sessions.getTree(file, filter),
 		loadContent: (file, leafEntryId) =>
-			loadContent(leafEntryId ? { sessionFile: file, leafEntryId } : { sessionFile: file }),
-		loadSessionInfo,
-		loadForkPoints,
+			loadContent(leafEntryId ? { sessionFile: file, leafEntryId, manager: sessions.get(file) } : { sessionFile: file, manager: sessions.get(file) }),
+		loadSessionInfo: (file) => {
+			const manager = tryGetSession(file);
+			return manager ? loadSessionInfo(file, manager) : Promise.resolve(undefined);
+		},
+		loadForkPoints: (file) => loadForkPoints(file, sessions.get(file)),
 		loadChangelog: (source) => (source === "plugin" ? loadPluginChangelog() : loadChangelog()),
 		// 上下文占用：当前会话给 pi footer 那份 + 运行态（系统提示词 / 记忆 / 技能 / 工具定义），其他会话按最后的 model 反查窗口。
-		loadContextUsage: (file) =>
-			loadContextUsage(file, {
-				...(isCurrentSession(ctx, file)
+		loadContextUsage: (file) => {
+			const current = isCurrentSession(ctx, file);
+			if (!current && !existsSync(file)) return Promise.resolve(undefined);
+			const manager = tryGetSession(file);
+			if (!manager) return Promise.resolve(undefined);
+			return loadContextUsage(file, {
+				manager,
+				...(current
 					? { live: { usage: ctx.getContextUsage(), systemPrompt: ctx.getSystemPrompt(), systemPromptOptions: ctx.getSystemPromptOptions(), tools: pi.getAllTools() } }
 					: {}),
 				findContextWindow: (modelId) => ctx.modelRegistry.getAll().find((m) => m.id === modelId)?.contextWindow,
-			}),
+			});
+		},
 	};
 	// 副作用统一走 actions 层；目标是当前会话时用 pi 内存里的 API（setLabel / setSessionName / navigateTree），
-	// 其他历史会话则直接读写文件或先 switchSession。
+	// 其他历史会话则直接读写文件或先 switchSession。写操作完成后主动清理该文件的读缓存。
 	const actions: ActionSource = {
-		copyNodeText,
-		setNodeLabel: (file, entryId, label) => labelNode(pi, ctx, file, entryId, label),
+		copyNodeText: (file, entryId) => copyNodeText(file, entryId, sessions.get(file)),
+		setNodeLabel: async (file, entryId, label) => {
+			await labelNode(pi, ctx, file, entryId, label);
+			sessions.invalidate(file);
+		},
 		resumeSession: (file) => resumeSession(ctx, file),
 		restoreNode: (file, entryId, options) => restoreNode(ctx, file, entryId, options),
-		deleteSession: (file) => deleteSession(ctx, file),
+		deleteSession: async (file) => {
+			const method = await deleteSession(ctx, file);
+			sessions.invalidate(file);
+			return method;
+		},
 		updateSessionState: (change) => updateSessionFileState(getAgentDir(), change),
-		renameSession: (file, name) => renameSession(pi, ctx, file, name),
+		renameSession: async (file, name) => {
+			await renameSession(pi, ctx, file, name);
+			sessions.invalidate(file);
+		},
 		newSession: (name) => newSession(ctx, name),
 		forkSession: (file, entryId) => forkSession(ctx, file, entryId),
 		cloneSession: (file) => cloneSession(ctx, file),
 		compactSession: (file, customInstructions) => compactSession(ctx, file, customInstructions),
-		copyLastReply,
+		copyLastReply: (file) => copyLastReply(file, sessions.get(file)),
 		copyText,
 		// 导出 / 分享的 HTML 走 pi 自己的 `pi --export`；相对路径和默认文件名都按 pi 的工作目录算。
 		exportTarget: (file, format, input) => exportTarget(ctx.cwd, file, format, input),

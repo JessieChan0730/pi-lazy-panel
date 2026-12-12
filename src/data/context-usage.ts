@@ -26,6 +26,7 @@ import {
 	calculateContextTokens,
 	DEFAULT_COMPACTION_SETTINGS,
 	estimateTokens,
+	type ExtensionCommandContext,
 	formatSkillsForPrompt,
 	getLastAssistantUsage,
 	SessionManager,
@@ -50,11 +51,18 @@ export interface LiveContextInputs {
 	tools: readonly ToolInfo[];
 }
 
+export type ContextUsageSessionReader = Pick<
+	ExtensionCommandContext["sessionManager"],
+	"getBranch" | "getEntries" | "getLeafId" | "buildContextEntries"
+>;
+
 export interface LoadContextUsageOptions {
 	/** Present when `sessionFile` is pi's current session: the full prompt-side breakdown. */
 	live?: LiveContextInputs;
 	/** Look up a model's context window by its id (via `ctx.modelRegistry`), for other sessions. */
 	findContextWindow?: (modelId: string) => number | undefined;
+	/** Already-opened session manager (live or cached), avoiding a redundant disk read. */
+	manager?: ContextUsageSessionReader;
 }
 
 /** Estimate the tokens of an arbitrary value (chars/4, like pi-cc's tool-definition counting). */
@@ -71,12 +79,16 @@ function embeddedTokens(prompt: string, chunk: string): number {
 
 /** Gather the data shown by the Context usage dialog for `sessionFile`. */
 export async function loadContextUsage(sessionFile: string, options: LoadContextUsageOptions = {}): Promise<ContextUsageInfo | undefined> {
-	if (!existsSync(sessionFile)) return undefined;
-	let manager: SessionManager;
-	try {
-		manager = SessionManager.open(sessionFile);
-	} catch {
-		return undefined;
+	let manager: ContextUsageSessionReader;
+	if (options.manager) {
+		manager = options.manager;
+	} else {
+		if (!existsSync(sessionFile)) return undefined;
+		try {
+			manager = SessionManager.open(sessionFile);
+		} catch {
+			return undefined;
+		}
 	}
 	const live = options.live;
 	const branch = manager.getBranch(resolveContentLeaf(manager));

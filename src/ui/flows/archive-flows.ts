@@ -1,8 +1,8 @@
 /** Session organization flows: explicit file targets, atomic persistence, then refresh. */
+import { sessionTitle } from "../../data/sessions.ts";
 import { t } from "../../i18n/index.ts";
-import { findSessionIndex, sessionTitle } from "../../data/sessions.ts";
 import type { DeleteMethod, SessionFileChange, SessionRow } from "../../types.ts";
-import { sessionFileKey } from "../../utils/session-file-key.ts";
+import { sameSessionFile, sessionFileKey } from "../../utils/session-file-key.ts";
 import { applySessionFileState } from "../state.ts";
 import { alertDialogSpec, cannotDeleteActiveTitle } from "../widgets/alert-dialog.ts";
 import { confirmDialogSpec, deleteSessionsTitle, deleteSessionTitle } from "../widgets/confirm-dialog.ts";
@@ -131,9 +131,9 @@ export function confirmDeleteArchivedSessions(host: FlowHost, rows: readonly Ses
 		host.setStatus(t("status.deleteUnavailable"));
 		return;
 	}
-	const targets = rows.filter((row) => findSessionIndex([row], host.currentSessionFile) !== 0);
+	const targets = rows.filter((row) => !sameSessionFile(row.file, host.currentSessionFile));
 	if (targets.length === 0) {
-		const active = rows.find((row) => findSessionIndex([row], host.currentSessionFile) === 0);
+		const active = rows.find((row) => sameSessionFile(row.file, host.currentSessionFile));
 		openCannotDeleteAlert(host, active);
 		return;
 	}

@@ -3312,39 +3312,61 @@ test("r opens a centered Rename box pre-filled with the name; Enter saves and th
 	failing.panel.dispose();
 });
 
-test("s cycles the sort recent → created → title → threaded → recent; the list is re-fetched and the cursor follows its session", async () => {
-	const h = makeSessionActionPanel();
+test("s cycles the sort recent → created → title → threaded → recent in memory without re-fetching, and the cursor follows its session", async () => {
+	// Different updatedAt / createdAt / title / parentFile so every mode produces a distinct order.
+	const parent = { ...row(1, "/a"), name: "zeta", createdAt: 100, updatedAt: 300 };
+	const rows: SessionRow[] = [
+		parent,
+		{ ...row(2, "/a"), name: "alpha", createdAt: 300, updatedAt: 200 },
+		{ ...row(3, "/a"), name: "mid", createdAt: 200, updatedAt: 100, parentFile: parent.file },
+	];
+	let listCalls = 0;
+	const h = makeSessionActionPanel({
+		data: {
+			listSessions: async () => {
+				listCalls++;
+				return rows;
+			},
+		},
+	});
 	await h.panel.load();
 	assert.equal(h.panel.state.sort, "recent");
+	assert.equal(listCalls, 1);
+	// Move cursor to "mid" (index 2 in recent order: zeta, alpha, mid)
+	h.panel.handleInput("j");
 	h.panel.handleInput("j");
 	await settle();
-	assert.equal(h.panel.state.cursor.sessions, 1);
+	assert.equal(h.panel.state.cursor.sessions, 2);
 	const treeCalls = h.treeCalls.length;
 
+	// created: alpha(300), mid(200), zeta(100) → cursor follows mid to index 1
 	h.panel.handleInput("s");
-	await flush();
 	assert.equal(h.panel.state.sort, "created");
+	assert.equal(listCalls, 1, "cycleSort re-sorts in memory without re-scanning disk");
 	assert.ok(h.footer().includes("sort: created"), h.footer());
 	assert.ok(h.header().includes("created"), h.header());
 	assert.equal(h.panel.state.cursor.sessions, 1);
-	h.panel.handleInput("s");
-	await flush();
-	assert.equal(h.panel.state.sort, "title");
 
-	// threaded lists the rows backwards: beta is still the middle row, so the cursor stays on it
+	// title: alpha, mid, zeta → mid stays at index 1
 	h.panel.handleInput("s");
-	await flush();
-	assert.equal(h.panel.state.sort, "threaded");
-	assert.deepEqual(h.lists, ["recent", "created", "title", "threaded"]);
+	assert.equal(h.panel.state.sort, "title");
 	assert.equal(h.panel.state.cursor.sessions, 1);
+
+	// threaded: zeta(depth 0), mid(depth 1, forked from zeta), alpha(depth 0) → mid stays at index 1 and renders indented
+	h.panel.handleInput("s");
+	assert.equal(h.panel.state.sort, "threaded");
+	assert.equal(h.panel.state.cursor.sessions, 1);
+	assert.ok(h.text().some((l) => l.includes("›   mid")), "threaded mode indents the forked child");
+
+	// move up to zeta, then cycle back to recent: zeta stays at index 0 and mid loses its thread indent
 	h.panel.handleInput("k");
 	await settle();
-	assert.ok(h.text().some((l) => l.includes("› third words")), "threaded order puts the third session first");
+	assert.ok(h.text().some((l) => l.includes("› zeta")));
 	h.panel.handleInput("s");
-	await flush();
 	assert.equal(h.panel.state.sort, "recent");
-	// the cursor followed s3 to the bottom; the tree was not reloaded by the re-sorts themselves
-	assert.equal(h.panel.state.cursor.sessions, 2);
+	assert.equal(listCalls, 1, "still only the initial listSessions call");
+	assert.equal(h.panel.state.cursor.sessions, 0);
+	assert.ok(!h.text().some((l) => l.includes("    mid")), "leaving threaded strips stale thread indentation");
 	assert.equal(h.treeCalls.length, treeCalls + 1, "only the k move loaded a tree");
 	h.panel.dispose();
 });

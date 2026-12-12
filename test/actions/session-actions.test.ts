@@ -11,33 +11,37 @@ import { homedir, tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { test } from "node:test";
 import { SessionManager, CredentialSynchronizationError } from "@earendil-works/pi-coding-agent";
+import type { CommandSpec } from "../../src/actions/external-command.ts";
 import {
 	cloneSession,
-	type CommandSpec,
 	type CompactContext,
 	compactSession,
 	CURRENT_SESSION_DELETE_ERROR,
-	defaultExportName,
 	deleteSession,
-	exportSession,
-	exportTarget,
 	type ForkContext,
 	forkSession,
-	GH_NOT_INSTALLED,
-	GH_NOT_LOGGED_IN,
-	type ImportContext,
-	importProblem,
-	importSession,
 	type NewSessionContext,
 	newSession,
-	RADIUS_NOT_AUTHENTICATED,
-	radiusAuthenticated,
 	renameSession,
 	resumeSession,
+} from "../../src/actions/session-actions.ts";
+import {
+	GH_NOT_INSTALLED,
+	GH_NOT_LOGGED_IN,
+	RADIUS_NOT_AUTHENTICATED,
+	radiusAuthenticated,
 	shareBearerToken,
 	shareSession,
 	shareViewerUrl,
-} from "../../src/actions/session-actions.ts";
+} from "../../src/actions/share-actions.ts";
+import {
+	defaultExportName,
+	exportSession,
+	exportTarget,
+	type ImportContext,
+	importProblem,
+	importSession,
+} from "../../src/actions/transfer-actions.ts";
 import { type RestoreContext, restoreNode } from "../../src/actions/tree-actions.ts";
 import { checkRadiusApiKey, loginRadius, logoutRadius } from "../../src/actions/radius-auth.ts";
 import { EXTENSION_ID, SPINNER_FRAMES } from "../../src/constants.ts";
@@ -897,6 +901,17 @@ test("exportSession jsonl: a fresh header plus the active branch re-chained; the
 	await assert.rejects(exportSession(ctx, join(dir, "missing.jsonl"), "jsonl", join(dir, "x.jsonl")), /session file not found/);
 });
 
+test("export actions reject case-variant session paths on Windows without changing the file", { skip: process.platform !== "win32" }, async (t) => {
+	const dir = tempDir(t);
+	const s = makeSession(dir);
+	const variant = s.file.toUpperCase();
+	assert.notEqual(variant, s.file);
+	const before = readFileSync(s.file, "utf8");
+	assert.equal(exportTarget(dir, s.file, "jsonl", variant).problem, "session-file");
+	await assert.rejects(exportSession({ sessionManager: s.manager }, s.file, "jsonl", variant), /session file itself/);
+	assert.equal(readFileSync(s.file, "utf8"), before);
+});
+
 test("exportSession html: runs `pi --export <file> <out>` (creating the folder) and reports pi's error", async (t) => {
 	const dir = tempDir(t);
 	const s = makeSession(dir);
@@ -938,6 +953,23 @@ test("importSession: copies into the session folder (renaming on clashes) and sw
 	await importSession(ctx, dest);
 	assert.equal(fake.switches[2]?.file, dest);
 	assert.equal(readdirSync(dir).length, before);
+});
+
+test("importSession recognizes a case-variant stored path on Windows without creating a duplicate", { skip: process.platform !== "win32" }, async (t) => {
+	const dir = tempDir(t);
+	const current = makeSession(dir);
+	const target = makeSession(dir);
+	const variant = target.file.toUpperCase();
+	assert.notEqual(variant, target.file);
+	const fake = fakeCtx(current.manager);
+	const ctx = { ...fake.ctx, cwd: dir } as unknown as ImportContext;
+	const filesBefore = readdirSync(dir).sort();
+	const contentBefore = readFileSync(target.file, "utf8");
+	assert.equal(await importSession(ctx, variant), "switched");
+	assert.equal(fake.switches.length, 1);
+	assert.equal(fake.switches[0]?.file.toLowerCase(), target.file.toLowerCase());
+	assert.deepEqual(readdirSync(dir).sort(), filesBefore);
+	assert.equal(readFileSync(target.file, "utf8"), contentBefore);
 });
 
 test("importSession: bad input is refused before pi is touched, and a copy is removed when the switch does not happen", async (t) => {

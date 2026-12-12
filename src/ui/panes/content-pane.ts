@@ -47,6 +47,46 @@ export interface ContentPaneProps {
 	theme: Theme;
 }
 
+/** Render the single top border / header line of a message block. */
+export function renderBlockHeader(block: ContentBlock, inner: number, theme: Theme, highlighted: boolean): string {
+	const boxW = Math.max(10, inner - 2);
+	const isUser = block.role === "user";
+	const who = isUser ? t("pane.you") : t("pane.assistant");
+	const head = ` ${who} · ${formatTime(block.timestamp)} `;
+	const borderStyle = (s: string) => theme.fg(isUser ? "userMessageText" : "accent", s);
+	const headStyle = (s: string) => theme.bold(theme.fg(isUser ? "userMessageText" : "accent", s));
+	// 被 tree 选中的消息：左边距变成 › 箭头，头部整行加选中背景，方便一眼定位。
+	// fill 必须按可见宽度算：中文标签（你 / AI助手）是全角字符，用 head.length 会算漏，
+	// 导致 ┐ 被推到右边、和下边框对不齐，甚至溢出面板被截成 …。
+	const fill = Math.max(0, boxW - 3 - visibleWidth(head));
+	const headerRaw = borderStyle("┌─") + headStyle(head) + borderStyle("─".repeat(fill) + "┐");
+	return highlighted ? theme.bg("selectedBg", fit(theme.bold(theme.fg("accent", "›")) + headerRaw, inner)) : " " + headerRaw;
+}
+
+/**
+ * Paint `highlightEntryId` onto an already-laid-out (unhighlighted) `base` layout
+ * without re-running Markdown rendering for every message block.
+ *
+ * 在已排好版的基线行缓冲上增量替换单个消息块的头部行：TREE 面板上下移动光标时
+ * 不必重新跑全篇 Markdown 渲染。
+ */
+export function applyContentHighlight(
+	base: ContentLayout,
+	blocks: readonly ContentBlock[],
+	inner: number,
+	theme: Theme,
+	highlightEntryId: string | undefined,
+): ContentLayout {
+	if (!highlightEntryId) return base;
+	const start = base.starts.get(highlightEntryId);
+	if (start === undefined) return base;
+	const block = blocks.find((b) => b.entryId === highlightEntryId);
+	if (!block) return base;
+	const lines = base.lines.slice();
+	lines[start] = renderBlockHeader(block, inner, theme, true);
+	return { lines, starts: base.starts, searchable: base.searchable };
+}
+
 /** Layout all blocks into body lines of exactly `inner` width. */
 export function layoutContent(blocks: ContentBlock[], inner: number, theme: Theme, highlightEntryId?: string): ContentLayout {
 	const lines: string[] = [];
@@ -63,19 +103,10 @@ export function layoutContent(blocks: ContentBlock[], inner: number, theme: Them
 
 	for (const block of blocks) {
 		const isUser = block.role === "user";
-		const isHighlight = block.entryId === highlightEntryId;
-		const who = isUser ? t("pane.you") : t("pane.assistant");
-		const head = ` ${who} · ${formatTime(block.timestamp)} `;
 		const borderStyle = (s: string) => theme.fg(isUser ? "userMessageText" : "accent", s);
-		const headStyle = (s: string) => theme.bold(theme.fg(isUser ? "userMessageText" : "accent", s));
 
-		// 被 tree 选中的消息：左边距变成 › 箭头，头部整行加选中背景，方便一眼定位。
-		// fill 必须按可见宽度算：中文标签（你 / AI助手）是全角字符，用 head.length 会算漏，
-		// 导致 ┐ 被推到右边、和下边框对不齐，甚至溢出面板被截成 …。
-		const fill = Math.max(0, boxW - 3 - visibleWidth(head));
-		const headerRaw = borderStyle("┌─") + headStyle(head) + borderStyle("─".repeat(fill) + "┐");
 		starts.set(block.entryId, lines.length);
-		push(isHighlight ? theme.bg("selectedBg", fit(theme.bold(theme.fg("accent", "›")) + headerRaw, inner)) : " " + headerRaw, false);
+		push(renderBlockHeader(block, inner, theme, block.entryId === highlightEntryId), false);
 
 		const md = new Markdown(block.markdown, 0, 0, mdTheme);
 		let rendered: readonly string[];

@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import fsAsync from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { loadSessionFileState, updateSessionFileState } from "../../src/config/archive.ts";
@@ -182,16 +184,22 @@ test("archive unpins in the same atomic rename; unarchive does not restore the o
 	const a = join(dir, "a.jsonl");
 	const b = join(dir, "b.jsonl");
 	writeState(dir, [a, b], []);
+	const stateFile = join(dir, STATE_FILE_NAME);
 	const originalRename = fsAsync.rename;
+	let stateRenames = 0;
 	const rename = t.mock.method(fsAsync, "rename", async (from: string, to: string) => {
-		assert.equal(to, join(dir, STATE_FILE_NAME));
-		assert.deepEqual(loadSessionFileState(dir), { pinned: [a, b], archived: [] });
-		assert.deepEqual(JSON.parse(fs.readFileSync(from, "utf8")), { version: 1, pinned: [b], archived: [a] });
+		if (to === stateFile) {
+			stateRenames++;
+			assert.deepEqual(loadSessionFileState(dir), { pinned: [a, b], archived: [] });
+			assert.deepEqual(JSON.parse(fs.readFileSync(from, "utf8")), { version: 1, pinned: [b], archived: [a] });
+		}
 		await originalRename(from, to);
-		assert.deepEqual(loadSessionFileState(dir), { pinned: [b], archived: [a] });
+		if (to === stateFile) {
+			assert.deepEqual(loadSessionFileState(dir), { pinned: [b], archived: [a] });
+		}
 	});
 	await updateSessionFileState(dir, { type: "archive", files: [a] });
-	assert.equal(rename.mock.callCount(), 1, "both fields share one commit point");
+	assert.equal(stateRenames, 1, "both fields share one commit point");
 	rename.mock.restore();
 	assert.deepEqual(await updateSessionFileState(dir, { type: "unarchive", files: [a] }), { pinned: [b], archived: [] });
 	assertOnlyState(dir);
@@ -308,8 +316,11 @@ for (const failure of ["writeFile", "sync", "rename"] as const) {
 		writeState(dir, [a], []);
 		const before = fs.readFileSync(join(dir, STATE_FILE_NAME), "utf8");
 		if (failure === "rename") {
-			t.mock.method(fsAsync, "rename", async () => {
-				throw ioError("EPERM");
+			const stateFile = join(dir, STATE_FILE_NAME);
+			const originalRename = fsAsync.rename;
+			t.mock.method(fsAsync, "rename", async (from: string, to: string) => {
+				if (to === stateFile) throw ioError("EPERM");
+				return originalRename(from, to);
 			});
 		} else {
 			const originalOpen = fsAsync.open;
@@ -334,7 +345,7 @@ test("lock acquisition permission errors never write state", async (t) => {
 	const before = fs.readFileSync(join(dir, STATE_FILE_NAME), "utf8");
 	const originalMkdir = fsAsync.mkdir;
 	t.mock.method(fsAsync, "mkdir", (...args: unknown[]) => {
-		if (String(args[0]).endsWith(".lock")) return Promise.reject(ioError("EACCES"));
+		if (String(args[0]).includes(".lock")) return Promise.reject(ioError("EACCES"));
 		return Reflect.apply(originalMkdir, fsAsync, args);
 	});
 	await assert.rejects(updateSessionFileState(dir, { type: "pin", files: [join(dir, "a.jsonl")] }), /Cannot acquire session state lock/);
@@ -342,7 +353,7 @@ test("lock acquisition permission errors never write state", async (t) => {
 	assertOnlyState(dir);
 });
 
-test("an old or live lock is never stolen; bounded timeout names the recovery path and preserves state", { timeout: 10000 }, async (t) => {
+test("unknown lock contents are never stolen; bounded timeout names the recovery path and preserves state", async (t) => {
 	const dir = tempDir(t);
 	const file = join(dir, STATE_FILE_NAME);
 	const lock = `${file}.lock`;
@@ -351,16 +362,52 @@ test("an old or live lock is never stolen; bounded timeout names the recovery pa
 	fs.mkdirSync(lock);
 	fs.writeFileSync(join(lock, "owner"), String(process.pid));
 	fs.utimesSync(lock, new Date(0), new Date(0));
-	const started = performance.now();
-	await assert.rejects(updateSessionFileState(dir, { type: "pin", files: [join(dir, "a.jsonl")] }), (error: unknown) => {
+	await assert.rejects(updateSessionFileState(dir, { type: "pin", files: [join(dir, "a.jsonl")] }, { lockTimeoutMs: 50 }), (error: unknown) => {
 		assert.ok(error instanceof Error);
 		assert.ok(error.message.includes(lock));
 		assert.match(error.message, /Timed out.*close all pi processes/);
 		return true;
 	});
-	assert.ok(performance.now() - started < 9000, "lock wait is bounded");
 	assert.equal(fs.readFileSync(join(lock, "owner"), "utf8"), String(process.pid));
 	assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+/** PID of a process that has certainly exited, used to fake a lock left behind by a crash. */
+async function exitedPid(): Promise<number> {
+	const child = spawn(process.execPath, ["-e", ""]);
+	await once(child, "exit");
+	const { pid } = child;
+	assert.ok(pid !== undefined);
+	return pid;
+}
+
+test("stale locks from a dead local process or aged empty legacy locks are reclaimed, while live local locks stay protected", async (t) => {
+	const dir = tempDir(t);
+	const file = join(dir, STATE_FILE_NAME);
+	const lock = `${file}.lock`;
+	const a = join(dir, "a.jsonl");
+	const b = join(dir, "b.jsonl");
+
+	// 1. 崩溃进程留下的新锁：按已退出 PID 立即回收。
+	fs.mkdirSync(lock);
+	fs.writeFileSync(join(lock, `owner-${randomUUID()}.json`), JSON.stringify({ pid: await exitedPid(), host: hostname(), at: Date.now() }));
+	assert.deepEqual(await updateSessionFileState(dir, { type: "pin", files: [a] }, { lockTimeoutMs: 0 }), { pinned: [a], archived: [] });
+	assertOnlyState(dir);
+
+	// 2. 旧版留下的空锁目录：新锁等待，超过 30 秒后回收。
+	fs.mkdirSync(lock);
+	await assert.rejects(updateSessionFileState(dir, { type: "archive", files: [b] }, { lockTimeoutMs: 0 }), /Timed out/);
+	const old = new Date(Date.now() - 60_000);
+	fs.utimesSync(lock, old, old);
+	assert.deepEqual(await updateSessionFileState(dir, { type: "archive", files: [b] }, { lockTimeoutMs: 0 }), { pinned: [a], archived: [b] });
+	assertOnlyState(dir);
+
+	// 3. 本机存活进程持有的锁：即使超过 30 秒也绝不抢占，且超时提示带属主信息。
+	fs.mkdirSync(lock);
+	fs.writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: process.pid, host: hostname(), at: Date.now() }));
+	fs.utimesSync(lock, old, old);
+	await assert.rejects(updateSessionFileState(dir, { type: "unpin", files: [a] }, { lockTimeoutMs: 0 }), /Timed out.*held by pid/);
+	assert.equal(fs.statSync(lock).isDirectory(), true);
 });
 
 test("unlock failure after rename explicitly reports that the state was saved", async (t) => {

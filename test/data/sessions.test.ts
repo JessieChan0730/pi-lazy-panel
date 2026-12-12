@@ -5,11 +5,14 @@
  */
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
+import { test } from "node:test";
 import { SessionManager, type SessionInfo } from "@earendil-works/pi-coding-agent";
-import { findSessionIndex, listArchivedSessions } from "../../src/data/sessions.ts";
+import { clearLastModelCache, findSessionIndex, listArchivedSessions, readLastModel, sortSessions } from "../../src/data/sessions.ts";
 import type { SessionRow } from "../../src/types.ts";
+import { sameSessionFile } from "../../src/utils/session-file-key.ts";
 
 function row(file: string): SessionRow {
 	return { file, id: file, cwd: "/w", preview: "", createdAt: 0, updatedAt: 0, messageCount: 1 };
@@ -100,4 +103,65 @@ test("sortSessions: pinned files sit on top in pin order (flat, no thread indent
 	assert.deepEqual(files(sortSessions(rows, "recent", ["zzz", "b"])), ["b", "a", "c", "d"]);
 	// input not mutated
 	assert.deepEqual(files(rows), ["a", "b", "c", "d"]);
+});
+
+test("sortSessions strips stale threadDepth when re-sorting a threaded list into another mode", () => {
+	const r = (file: string, over: Partial<SessionRow>): SessionRow => ({ ...row(file), ...over });
+	const rows = [
+		r("a", { createdAt: 1, updatedAt: 40, name: "parent" }),
+		r("b", { createdAt: 2, updatedAt: 20, parentFile: "a", name: "child" }),
+	];
+	const threaded = sortSessions(rows, "threaded");
+	assert.deepEqual(threaded.map((s) => s.threadDepth), [0, 1]);
+	for (const mode of ["recent", "created", "title"] as const) {
+		const flat = sortSessions(threaded, mode);
+		assert.deepEqual(flat.map((s) => s.threadDepth), [undefined, undefined], `${mode} clears threadDepth`);
+	}
+});
+
+test("sameSessionFile matches normalized paths and handles undefined", () => {
+	const a = path.resolve("sessions", "a.jsonl");
+	assert.equal(sameSessionFile(a, path.join("sessions", "..", "sessions", "a.jsonl")), true);
+	assert.equal(sameSessionFile(a, undefined), false);
+	assert.equal(sameSessionFile(undefined, undefined), false);
+	if (process.platform === "win32") {
+		assert.equal(sameSessionFile(a.toLowerCase(), a.toUpperCase()), true);
+	}
+});
+
+test("readLastModel scans backwards, ignores message mentions and malformed lines, and refreshes on file change", () => {
+	clearLastModelCache();
+	const dir = mkdtempSync(path.join(tmpdir(), "lazy-panel-last-model-"));
+	try {
+		const file = path.join(dir, "session.jsonl");
+		const header = JSON.stringify({ type: "session", version: 3, id: "s1", timestamp: "2026-01-01T00:00:00.000Z", cwd: dir });
+		const m1 = JSON.stringify({ type: "model_change", id: "e1", parentId: null, timestamp: "2026-01-01T00:00:01.000Z", provider: "a", modelId: "model-old" });
+		const m2 = JSON.stringify({ type: "model_change", id: "e2", parentId: "e1", timestamp: "2026-01-01T00:00:02.000Z", provider: "a", modelId: "model-latest" });
+		const decoy = JSON.stringify({
+			type: "message",
+			id: "e3",
+			parentId: "e2",
+			timestamp: "2026-01-01T00:00:03.000Z",
+			message: { role: "user", content: 'talk about {"type":"model_change","modelId":"fake"}', timestamp: 1 },
+		});
+		writeFileSync(file, `${header}\n${m1}\n{malformed json\n${m2}\n${decoy}\n`);
+		assert.equal(readLastModel(file), "model-latest");
+		// Second call hits the cache without error
+		assert.equal(readLastModel(file), "model-latest");
+
+		// Appending a newer model_change invalidates the (mtimeMs, size) cache
+		const m3 = JSON.stringify({ type: "model_change", id: "e4", parentId: "e3", timestamp: "2026-01-01T00:00:04.000Z", provider: "a", modelId: "model-next" });
+		writeFileSync(file, `${header}\n${m1}\n${m2}\n${decoy}\n${m3}\n`);
+		utimesSync(file, new Date(Date.now() + 2000), new Date(Date.now() + 2000));
+		assert.equal(readLastModel(file), "model-next");
+
+		// Session with no model_change returns undefined
+		const empty = path.join(dir, "empty.jsonl");
+		writeFileSync(empty, `${header}\n`);
+		assert.equal(readLastModel(empty), undefined);
+		assert.equal(readLastModel(path.join(dir, "missing.jsonl")), undefined);
+	} finally {
+		clearLastModelCache();
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
