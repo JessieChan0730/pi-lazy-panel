@@ -3184,7 +3184,7 @@ test("the session pi has open is tagged '(current)' after its title, and only th
 	none.panel.dispose();
 });
 
-test("while pi is busy the current session's tag is a rotating 'running' marker, back to '(current)' once idle", async (ctx) => {
+test("while pi is busy the current session shows a rotating 'running' marker on line 2 while keeping '(current)' on line 1", async (ctx) => {
 	ctx.mock.timers.enable({ apis: ["setInterval"] });
 	let idle = false;
 	const h = makeSessionActionPanel({ currentSessionFile: "/tmp/s2.jsonl", data: { isAgentIdle: () => idle } });
@@ -3192,26 +3192,82 @@ test("while pi is busy the current session's tag is a rotating 'running' marker,
 	await h.panel.load();
 	const running = () => h.text().filter((l) => /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running/.test(l));
 	const current = () => h.text().filter((l) => l.includes("(current)"));
-	assert.equal(running().length, 1, "only the session pi has open can be running");
-	assert.ok(running()[0]!.includes("beta ⠋ running"), running()[0]);
-	assert.equal(current().length, 0, "the marker replaces the current tag instead of stacking on it");
+	assert.equal(running().length, 1, "only the busy session shows the running marker");
+	assert.ok(running()[0]!.includes("⠋ running"), running()[0]);
+	assert.equal(current().length, 1, "the current tag stays on line 1 while running");
+	assert.ok(current()[0]!.includes("beta(current)"), current()[0]);
 	// 和 pi 的 Working… 同一个节奏：每 80ms 转一帧
 	ctx.mock.timers.tick(79);
-	assert.ok(running()[0]!.includes("beta ⠋ running"), running()[0]);
+	assert.ok(running()[0]!.includes("⠋ running"), running()[0]);
 	ctx.mock.timers.tick(1);
-	assert.ok(running()[0]!.includes("beta ⠙ running"), running()[0]);
-	// agent 跑完：下一帧自己发现空闲，退回 (current) 并停表
+	assert.ok(running()[0]!.includes("⠙ running"), running()[0]);
+	// agent 跑完：下一帧自己发现空闲，去掉第二行运行态并停表，(current) 仍在
 	idle = true;
 	ctx.mock.timers.tick(80);
 	assert.equal(running().length, 0);
 	assert.equal(current().length, 1);
-	// 空闲时不轮询：面板开着时 agent 又跑起来，要等入口转发的 agent_start（syncActivity）才转
+	// 未注入跨终端轮询时，空闲不轮询：要等入口转发的 agent_start（syncActivity）才转
 	idle = false;
 	ctx.mock.timers.tick(1200);
 	assert.equal(running().length, 0);
 	h.panel.syncActivity();
 	assert.equal(running().length, 1);
-	assert.equal(current().length, 0);
+	assert.equal(current().length, 1);
+});
+
+test("cross-terminal running sessions spin alongside the current session and update via polling until disposed", async (ctx) => {
+	ctx.mock.timers.enable({ apis: ["setInterval"] });
+	let idle = false;
+	let externalRunning: string[] = ["/tmp/s1.jsonl"];
+	let pollCalls = 0;
+	const h = makeSessionActionPanel({
+		currentSessionFile: "/tmp/s2.jsonl",
+		data: {
+			isAgentIdle: () => idle,
+			listRunningSessions: () => {
+				pollCalls++;
+				return externalRunning;
+			},
+		},
+	});
+	ctx.after(() => h.panel.dispose());
+	await h.panel.load();
+
+	const detailLineOf = (title: string) => {
+		const lines = h.text();
+		const idx = lines.findIndex((l) => l.includes(title));
+		return idx >= 0 ? lines[idx + 1] ?? "" : "";
+	};
+	const titleLineOf = (title: string) => h.text().find((l) => l.includes(title)) ?? "";
+
+	// 两个终端同时运行：s2 有 (current) + 运行中，s1 只有运行中（没有 (current)）
+	assert.ok(titleLineOf("beta").includes("beta(current)"), titleLineOf("beta"));
+	assert.ok(!titleLineOf("alpha").includes("(current)"), titleLineOf("alpha"));
+	assert.match(detailLineOf("beta"), /⠋ running/);
+	assert.match(detailLineOf("alpha"), /⠋ running/);
+
+	// 本终端跑完：beta 立即停止转圈但保留 (current)，另一终端的 alpha 继续转
+	idle = true;
+	ctx.mock.timers.tick(80);
+	assert.ok(titleLineOf("beta").includes("beta(current)"), titleLineOf("beta"));
+	assert.doesNotMatch(detailLineOf("beta"), /running/);
+	assert.match(detailLineOf("alpha"), /⠙ running/);
+
+	// 另一终端跑完：下一次轮询（1s）发现后停止转圈
+	externalRunning = [];
+	ctx.mock.timers.tick(1000);
+	assert.doesNotMatch(detailLineOf("alpha"), /running/);
+
+	// 面板开着时另一终端重新开始运行：轮询自动拉起转圈
+	externalRunning = ["/tmp/s1.jsonl"];
+	ctx.mock.timers.tick(1000);
+	assert.match(detailLineOf("alpha"), /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running/);
+
+	// dispose 后停掉所有轮询与转圈定时器
+	h.panel.dispose();
+	const callsAtDispose = pollCalls;
+	ctx.mock.timers.tick(5000);
+	assert.equal(pollCalls, callsAtDispose);
 });
 
 test("the running marker needs a current session and stops ticking once the panel is disposed", async (ctx) => {

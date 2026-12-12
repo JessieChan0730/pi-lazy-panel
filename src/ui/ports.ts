@@ -76,6 +76,12 @@ import type {
 export interface DataSource {
 	/** Live pi activity, checked before entering another session; absent = no activity guard. */
 	isAgentIdle?(): boolean;
+	/**
+	 * Session files currently running in other pi processes (discovered via the
+	 * shared running-session registry). Polled while the panel is open so running
+	 * markers stay in sync across terminals; absent = only local `isAgentIdle`.
+	 */
+	listRunningSessions?(): readonly string[];
 	/** Apply visibility before pinning / threaded sorting. */
 	listSessions(scope: ListScope, sort: SessionSortMode, pinned: readonly string[], filter: SessionListFilter): Promise<SessionRow[]>;
 	/** X dialog: archived sessions from every directory, newest update first. */

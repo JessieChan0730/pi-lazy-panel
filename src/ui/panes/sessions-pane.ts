@@ -21,7 +21,7 @@
  * itself is never filtered.
  */
 
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme, ThemeColor } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { RUNNING_FRAMES } from "../../constants.ts";
 import { t } from "../../i18n/index.ts";
@@ -30,7 +30,7 @@ import { formatShortDate, shortenPath } from "../../utils/format.ts";
 import { cursorTone } from "../cursor-tone.ts";
 import { fit, frame, metaBudget } from "../frame.ts";
 import { highlightLine, matchStyle, searchMeta } from "../search-highlight.ts";
-import { sameSessionFile } from "../../utils/session-file-key.ts";
+import { sameSessionFile, sessionFileKey } from "../../utils/session-file-key.ts";
 
 export interface SessionsPaneProps {
 	rows: SessionRow[];
@@ -46,9 +46,12 @@ export interface SessionsPaneProps {
 	/** File pi currently has open, if any: that row's title gets a "current" tag (it is the one `d` refuses). */
 	currentFile?: string;
 	/**
-	 * Set while pi's agent is busy in `currentFile`: the "current" tag becomes a
-	 * braille spinner + "running", and this picks the spinner frame.
+	 * Session files whose agent is currently busy (this terminal and/or other pi
+	 * terminals). Each listed row shows a braille spinner + "running" at the start
+	 * of its detail line while `runningFrame` ticks; line 1 always keeps "(current)".
 	 */
+	runningFiles?: ReadonlySet<string>;
+	/** Picks the spinner frame for rows in `runningFiles`. */
 	runningFrame?: number;
 	/** Active `/` search of this pane: matching rows are highlighted, the header shows the count. */
 	search?: SearchView;
@@ -133,7 +136,10 @@ export function renderSessionsPane(p: SessionsPaneProps, width: number, height: 
 		body.push(theme.fg("muted", ` ${p.emptyMessage ?? t("pane.sessionsEmpty")}`));
 	} else {
 		const pinnedCount = p.pinnedCount ?? 0;
-		// 先把整份内容排成行缓冲（会话 2 行、分隔线 3 行：空 / 横线 / 空），再按行窗口切片。
+		const runningKeys = p.runningFrame !== undefined && p.runningFiles && p.runningFiles.size > 0
+			? new Set(Array.from(p.runningFiles, sessionFileKey))
+			: undefined;
+		// 先把整份内容排成行缓冲（会话 2 行、分隔线 1 行），再按行窗口切片。
 		const lines: string[] = [];
 		for (const el of sessionElements(p.rows.length, pinnedCount)) {
 			if (el.kind === "header") {
@@ -144,7 +150,8 @@ export function renderSessionsPane(p: SessionsPaneProps, width: number, height: 
 			const row = p.rows[i]!;
 			const isCursor = i === p.cursor;
 			const isCurrent = sameSessionFile(row.file, p.currentFile);
-			const rowLines = renderRow(row, inner, isCursor, isCurrent, p);
+			const isRunning = runningKeys?.has(sessionFileKey(row.file)) ?? false;
+			const rowLines = renderRow(row, inner, isCursor, isCurrent, isRunning, p);
 			// 搜索命中的行：两行里出现的关键词都加高亮，光标所在的当前匹配再加强调。
 			const search = p.search;
 			if (search?.matches.has(i)) {
@@ -178,9 +185,6 @@ export function renderSessionsPane(p: SessionsPaneProps, width: number, height: 
 	});
 }
 
-/** Columns the title keeps before the running marker drops its word and shows only the spinner. */
-const RUNNING_TITLE_MIN_WIDTH = 12;
-
 /** A dim group rule: `── PINNED ─────────` filling the pane width. */
 function renderGroupHeader(label: string, inner: number, theme: Theme): string {
 	const text = `── ${label} `;
@@ -188,7 +192,7 @@ function renderGroupHeader(label: string, inner: number, theme: Theme): string {
 	return theme.fg("dim", fit(text + rule, inner));
 }
 
-function renderRow(row: SessionRow, inner: number, isCursor: boolean, isCurrent: boolean, p: SessionsPaneProps): string[] {
+function renderRow(row: SessionRow, inner: number, isCursor: boolean, isCurrent: boolean, isRunning: boolean, p: SessionsPaneProps): string[] {
 	const { theme } = p;
 	const indent = "  ".repeat(row.threadDepth ?? 0);
 	// 光标标记 ›（占第一列，第二列留空对齐）；多选不再画图标，只靠标题着色区分。
@@ -198,56 +202,67 @@ function renderRow(row: SessionRow, inner: number, isCursor: boolean, isCurrent:
 	const emptyTitle = t("pane.emptySession");
 	const title = row.name ?? row.preview ?? emptyTitle;
 	const rightW = visibleWidth(date) + 1;
-	// pi 当前打开的会话：标题后紧跟一个 (current) / （当前）标记，不特殊着色。
-	// agent 正在这个会话里跑时，标记换成「点阵转圈 + running」（pi 自己 Working… 的那个转圈）：
-	// 转圈着 accent 色，文字是不加粗的 muted，标题颜色不动。换掉而不是追加，窄面板里不多挤标题。
-	const running = isCurrent && p.runningFrame !== undefined;
-	const spinner = RUNNING_FRAMES[(p.runningFrame ?? 0) % RUNNING_FRAMES.length] ?? RUNNING_FRAMES[0];
-	const runningWord = ` ${t("pane.running")}`;
-	const runningTag = ` ${spinner}${runningWord}`;
-	// 面板窄到带上文字后标题剩不下几列时，只留旋转方块（它只会出现在当前会话上，含义不变）。
-	const roomW = inner - visibleWidth(marker) - visibleWidth(indent) - rightW;
-	const wordFits = roomW - visibleWidth(runningTag) >= Math.min(visibleWidth(title || emptyTitle), RUNNING_TITLE_MIN_WIDTH);
-	const showWord = running && wordFits;
-	const currentTag = running ? (showWord ? runningTag : ` ${spinner}`) : isCurrent ? t("pane.current") : "";
+	// 第一行始终保留「当前会话」身份标记（(current) / （当前）），不再被运行态替换；
+	// 运行中状态（支持多终端并发运行）解耦到第二行开头显示。
+	const currentTag = isCurrent ? t("pane.current") : "";
 	const tagW = visibleWidth(currentTag);
+	const roomW = inner - visibleWidth(marker) - visibleWidth(indent) - rightW;
 
 	// line 1: marker + indent + title[(current)] ....... date
 	const titleW = Math.max(1, roomW - tagW);
 	// 先不补齐地截断标题，紧跟上标记，再把整体补齐到 titleW + tagW——这样标记紧贴标题，右侧空白补齐后日期照旧右对齐。
 	const titleWithTag = truncateToWidth(title || emptyTitle, titleW, "…", false) + currentTag;
 	const titleText = truncateToWidth(titleWithTag, titleW + tagW, "…", true);
-	// 运行中的标记要和标题分开着色：标题、标记、补齐的空白各自成段，总宽度和上面的 titleText 一致。
-	const titleSpan = (style: (s: string) => string): string => {
-		if (!running) return style(titleText);
-		const head = truncateToWidth(title || emptyTitle, titleW, "…", false);
-		const pad = " ".repeat(Math.max(0, titleW - visibleWidth(head)));
-		// 光标行的底色上 muted 会糊，和日期 / 详情一样提亮一档。
-		const word = showWord ? theme.fg(cursorTone("muted", isCursor), runningWord) : "";
-		return `${style(head)} ${theme.fg("accent", spinner)}${word}${pad}`;
-	};
 
-	// line 2: model · cwd · N msgs
+	// line 2: [⠋ running · ]model · cwd · N msgs
 	const details = [row.model ?? "", shortenPath(row.cwd), t("pane.msgs", { count: row.messageCount })].filter(Boolean).join(" · ");
-	const line2Raw = `  ${indent}${truncateToWidth(details, Math.max(1, inner - 2 - visibleWidth(indent)), "…", false)}`;
+	const detailPrefix = `  ${indent}`;
+	const detailAvail = Math.max(1, inner - visibleWidth(detailPrefix));
+	const detailColor = cursorTone("muted", isCursor);
+	const line2 = renderDetailLine(detailPrefix, details, detailAvail, isRunning, p.runningFrame, detailColor, theme);
 
 	if (isCursor) {
 		// 截断会在省略号前后插入完整重置码，分段补回背景，避免高亮在行中断开。
 		const hl = (s: string) => fit(s, inner).split("\x1b[0m").map((part) => theme.bg("selectedBg", part)).join("\x1b[0m");
 		// 光标行整行反白；被选中时标题额外着 accent 色。底色上的次级文字提亮一档（cursorTone），
 		// 否则 dim 的日期 / muted 的详情和 selectedBg 只差一点对比度，看着糊在一起。
-		const cursorTitle = titleSpan(isSelected ? (s) => theme.bold(theme.fg("accent", s)) : (s) => theme.bold(s));
+		const cursorTitle = isSelected ? theme.bold(theme.fg("accent", titleText)) : theme.bold(titleText);
 		return [
 			hl(theme.bold(theme.fg("accent", marker[0]!)) + marker.slice(1) + indent + cursorTitle + " " + theme.fg(cursorTone("dim", isCursor), date)),
-			hl(theme.fg(cursorTone("muted", isCursor), line2Raw)),
+			hl(line2),
 		];
 	}
 	// 选中行：标题用 accent 色，一眼能从列表里扫出来；未选中用普通 text 色。
-	const titleStyle = isSelected ? (s: string) => theme.fg("accent", s) : (s: string) => theme.fg("text", s);
+	const titleStyled = isSelected ? theme.fg("accent", titleText) : theme.fg("text", titleText);
 	return [
-		fit(marker + indent + titleSpan(titleStyle) + " " + theme.fg("dim", date), inner),
-		fit(theme.fg("muted", line2Raw), inner),
+		fit(marker + indent + titleStyled + " " + theme.fg("dim", date), inner),
+		fit(line2, inner),
 	];
+}
+
+function renderDetailLine(
+	prefix: string,
+	details: string,
+	avail: number,
+	isRunning: boolean,
+	runningFrame: number | undefined,
+	detailColor: ThemeColor,
+	theme: Theme,
+): string {
+	if (!isRunning) {
+		return theme.fg(detailColor, `${prefix}${truncateToWidth(details, avail, "…", false)}`);
+	}
+	const spinner = RUNNING_FRAMES[(runningFrame ?? 0) % RUNNING_FRAMES.length] ?? RUNNING_FRAMES[0];
+	const runningWord = ` ${t("pane.running")}`;
+	const badgeW = visibleWidth(spinner) + visibleWidth(runningWord);
+	// 第二行没有右侧日期，空间充裕时完整展示「⠋ running · 详情」；极窄面板里退回只留转圈，腾出详情空间。
+	const showWord = avail >= badgeW;
+	const usedW = showWord ? badgeW : visibleWidth(spinner);
+	const restW = avail - usedW;
+	// 剩余空间够放下 " · " + 至少一个字符时才拼详情，避免出现孤立的 " · "。
+	const tail = details && restW > 3 ? truncateToWidth(` · ${details}`, restW, "…", false) : "";
+	const restText = (showWord ? runningWord : "") + tail;
+	return `${theme.fg(detailColor, prefix)}${theme.fg("accent", spinner)}${restText ? theme.fg(detailColor, restText) : ""}`;
 }
 
 /** Header labels of the list scope (localised), long form and the short form used when space is tight. */

@@ -39,7 +39,7 @@ type PanelFactory = (tui: unknown, theme: Theme, keybindings: unknown, done: () 
 type Listener = (event: unknown, ctx: unknown) => unknown;
 
 /** Load the extension into a fake pi: its command plus `emit` to fire the pi events it subscribed to. */
-function registeredExtension(): { command: Command; emit: (event: string) => void } {
+function registeredExtension(): { command: Command; emit: (event: string, ctx?: unknown) => void } {
 	const commands: Command[] = [];
 	const listeners = new Map<string, Listener[]>();
 	const pi: Pick<ExtensionAPI, "registerCommand" | "registerShortcut" | "sendUserMessage"> & { on: (event: string, handler: Listener) => void } = {
@@ -55,8 +55,8 @@ function registeredExtension(): { command: Command; emit: (event: string) => voi
 	extension(pi as unknown as ExtensionAPI);
 	return {
 		command: commands[0]!,
-		emit: (event) => {
-			for (const handler of listeners.get(event) ?? []) handler({ type: event }, {});
+		emit: (event, ctx = {}) => {
+			for (const handler of listeners.get(event) ?? []) handler({ type: event }, ctx);
 		},
 	};
 }
@@ -306,20 +306,26 @@ test("agent_start reaches the open panel so the current session starts spinning,
 				opened = panel;
 				try {
 					await panel.load();
-					// 200 列：左栏够宽，标记带得上 running 这个词
-					const row = () => panel.render(200).find((line) => line.includes("Alpha")) ?? "";
-					assert.match(row(), /Alpha\(current\)/);
+					const sessionLines = (name: string) => {
+						const lines = panel.render(200);
+						const idx = lines.findIndex((line) => line.includes(name));
+						return idx >= 0 ? { title: lines[idx] ?? "", detail: lines[idx + 1] ?? "" } : { title: "", detail: "" };
+					};
+					assert.match(sessionLines("Alpha").title, /Alpha\(current\)/);
+					assert.doesNotMatch(sessionLines("Alpha").detail, /running/);
 					// 面板开着时 pi 开始跑（比如排队的后续消息）
 					idle = false;
 					const before = renders;
-					emit("agent_start");
-					assert.match(row(), /Alpha ⠋ running/);
+					emit("agent_start", { sessionManager: { getSessionFile: () => file } });
+					assert.match(sessionLines("Alpha").title, /Alpha\(current\)/);
+					assert.match(sessionLines("Alpha").detail, /⠋ running/);
 					assert.ok(renders > before, "the panel repaints as soon as the run starts");
 					ctx.mock.timers.tick(80);
-					assert.match(row(), /Alpha ⠙ running/);
+					assert.match(sessionLines("Alpha").detail, /⠙ running/);
 					idle = true;
 					ctx.mock.timers.tick(80);
-					assert.match(row(), /Alpha\(current\)/);
+					assert.match(sessionLines("Alpha").title, /Alpha\(current\)/);
+					assert.doesNotMatch(sessionLines("Alpha").detail, /running/);
 				} finally {
 					panel.dispose();
 				}
@@ -331,9 +337,81 @@ test("agent_start reaches the open panel so the current session starts spinning,
 	idle = false;
 	const after = renders;
 	emit("agent_start");
+	emit("session_shutdown");
 	ctx.mock.timers.tick(1200);
 	assert.equal(renders, after);
 	assert.ok(opened);
+});
+
+test("two pi instances sharing an agentDir see each other's running sessions while keeping (current) distinct", async (ctx) => {
+	ctx.mock.timers.enable({ apis: ["setInterval"] });
+	const dir = await mkdtemp(join(tmpdir(), "lazy-panel-multi-run-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	ctx.after(async () => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		await rm(dir, { recursive: true, force: true });
+	});
+	await writeFile(join(dir, "lazy-panel.json"), JSON.stringify({ locale: "en" }));
+	const now = new Date();
+	const fileA = join(dir, "a.jsonl");
+	const fileB = join(dir, "b.jsonl");
+	for (const [file, id, text] of [[fileA, "session-a", "A conversation"], [fileB, "session-b", "B conversation"]] as const) {
+		const entries = [
+			{ type: "session", version: CURRENT_SESSION_VERSION, id, timestamp: now.toISOString(), cwd: dir },
+			{ type: "message", id: "u1", parentId: null, timestamp: now.toISOString(), message: { role: "user", content: [{ type: "text", text }], timestamp: now.getTime() } },
+		];
+		await writeFile(file, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+	}
+	ctx.mock.method(SessionManager, "list", async () => [
+		{ path: fileA, id: "session-a", cwd: dir, name: "Alpha", created: now, modified: now, messageCount: 1, firstMessage: "A conversation", allMessagesText: "A conversation" },
+		{ path: fileB, id: "session-b", cwd: dir, name: "Beta", created: now, modified: now, messageCount: 1, firstMessage: "B conversation", allMessagesText: "B conversation" },
+	]);
+
+	const term1 = registeredExtension();
+	const term2 = registeredExtension();
+	ctx.after(() => {
+		term1.emit("session_shutdown");
+		term2.emit("session_shutdown");
+	});
+
+	// 终端 2 正在运行 Beta；终端 1 也在运行 Alpha
+	term2.emit("agent_start", { sessionManager: { getSessionFile: () => fileB } });
+	const context1 = {
+		mode: "tui",
+		cwd: dir,
+		isProjectTrusted: () => false,
+		isIdle: () => false,
+		sessionManager: { getSessionFile: () => fileA },
+		ui: fakeUi({
+			custom: async (factory: PanelFactory) => {
+				const panel = factory({ mode: "fullscreen", terminal: { rows: 24, columns: 120 }, requestRender: () => {} }, theme, {}, () => {});
+				try {
+					await panel.load();
+					const rowOf = (name: string) => {
+						const lines = panel.render(200);
+						const idx = lines.findIndex((line) => line.includes(name));
+						return idx >= 0 ? { title: lines[idx] ?? "", detail: lines[idx + 1] ?? "" } : { title: "", detail: "" };
+					};
+					// Alpha 是终端 1 的当前会话且运行中；Beta 是终端 2 运行中（不带 current）
+					assert.match(rowOf("Alpha").title, /Alpha\(current\)/);
+					assert.match(rowOf("Alpha").detail, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running/);
+					assert.doesNotMatch(rowOf("Beta").title, /\(current\)/);
+					assert.match(rowOf("Beta").detail, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running/);
+
+					// 终端 2 结束后，终端 1 轮询发现并移除 Beta 的运行标记，Alpha 保持不变
+					term2.emit("agent_settled");
+					ctx.mock.timers.tick(1000);
+					assert.match(rowOf("Alpha").detail, /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] running/);
+					assert.doesNotMatch(rowOf("Beta").detail, /running/);
+				} finally {
+					panel.dispose();
+				}
+			},
+		}),
+	} as unknown as ExtensionCommandContext;
+	await term1.command.handler("", context1);
 });
 
 /** Poll until `check` holds: the command reads its config files before pi's `custom()` factory runs. */
