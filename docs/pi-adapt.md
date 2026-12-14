@@ -1,6 +1,6 @@
 # pi 新版本自动适配指南
 
-仓库内置了一套基于 GitHub Actions 的自动适配工作流（`.github/workflows/pi-adapt.yml`），每 6 小时定时检测 npm 上 `@earendil-works/pi-coding-agent` 是否有新版本，有更新时自动拉取增量 `CHANGELOG.md`、调用 AI Coding Agent（Claude Code 或 Codex）分析与适配、跑完仓库门禁后提 PR 通知人工 Review。
+仓库内置了一套基于 GitHub Actions 的自动适配工作流（`.github/workflows/pi-adapt.yml`），每 6 小时定时检测 npm 上 `@earendil-works/pi-coding-agent` 是否有新版本，有更新时自动拉取增量 `CHANGELOG.md`、通过 pi CLI 直连 DeepSeek 官方平台分析与适配、跑完仓库门禁后提 PR 通知人工 Review。
 
 **核心原则**：
 - 以 `main` 分支 `package.json` 的 `devDependencies["@earendil-works/pi-coding-agent"]` 作为已适配版本基线；PR 合并后即自动记录。
@@ -27,23 +27,24 @@
 
 进入仓库页面的 **`Settings` → `Secrets and variables` → `Actions`**。
 
-### 1. AI 凭据（`Secrets` 页签，Claude 与 Codex 二选一或都配）
+### 1. AI 凭据（`Secrets` 页签，目前仅支持 DeepSeek 官方平台）
 
-| Secret 名称 | 适用引擎 | 说明 |
-| :--- | :--- | :--- |
-| `ANTHROPIC_API_KEY` | Claude | Anthropic 官方 API Key，或兼容中转站的 Key |
-| `CLAUDE_CODE_OAUTH_TOKEN` | Claude | 使用 Claude 订阅账号时，本地执行 `claude setup-token` 生成的 OAuth Token |
-| `ANTHROPIC_BASE_URL` | Claude | 可选，使用自定义端点 / API 中转时填写 |
-| `OPENAI_API_KEY` | Codex | OpenAI 官方 API Key，或兼容中转站的 Key；脚本在启动 Codex 时映射为新版 CLI 要求的 `CODEX_API_KEY`，无需额外登录 |
-| `OPENAI_BASE_URL` | Codex | 可选，自定义 Responses API 基础地址（例如 `https://agentrouter.org/v1`）；脚本显式配置自定义 provider，不依赖 CLI 自动读取此变量 |
+| Secret 名称 | 说明 |
+| :--- | :--- |
+| `DEEPSEEK_API_KEY` | 必填，从 [DeepSeek 官方平台](https://platform.deepseek.com/) 创建的 API Key |
+
+工作流复用 `prepare` 安装的 `@earendil-works/pi-coding-agent` CLI，以 `--provider deepseek` 调用内置官方 `https://api.deepseek.com` Chat Completions 接口，保留 `read` / `bash` / `edit` / `write` 工具循环。不安装 Codex 或 Claude Code，不需要登录，也不使用中转站地址。
+
+每次调用使用系统临时目录下独立的 `PI_CODING_AGENT_DIR`，禁用扩展、技能、Prompt 模板和项目配置加载，并使用内存会话。`PI_OFFLINE=1` 仅关闭自动模型目录刷新，不影响 DeepSeek API 请求；API Key 只通过环境变量传递，不写入配置或命令行参数。
 
 ### 2. 引擎与通知变量（`Variables` 页签，均可留空走默认值）
 
 | Variable 名称 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `PI_ADAPT_AGENT` | `auto` | `auto`（优先 Claude，否则 Codex）/ `claude` / `codex` |
-| `PI_ADAPT_MODEL` | *(空，用 CLI 默认)* | 可选，显式指定模型 ID |
+| `PI_ADAPT_MODEL` | `deepseek-flash` | 可选，支持 `deepseek-flash` / `deepseek-v4-pro`；留空使用 Flash |
 | `PI_ADAPT_REVIEWER` | 仓库所有者 | 自动指派 Assignee / Reviewer 的 GitHub 用户名 |
+
+**从旧配置迁移**：新增 Secret `DEEPSEEK_API_KEY`，将 `PI_ADAPT_MODEL` 清空或改为 `deepseek-flash`。旧的 `deepseek-v4.1-flash` 是非官方调用名称，会在检查阶段被拒绝。删除不再使用的 `PI_ADAPT_AGENT` Variable；旧 Anthropic/OpenAI Secrets 与端点不会被工作流读取。官方模型说明见 [Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing)。
 
 ### 3. PR 权限与可选 Fine-grained PAT
 
@@ -76,9 +77,7 @@
 
 ### 1. 手动触发（`workflow_dispatch`）
 
-将代码合并到 `main` 后，在仓库 **`Actions` → `Pi Auto Adapt` → `Run workflow`** 可按需传入三个参数：
-
-- `agent`：`auto` / `claude` / `codex`
+将代码合并到 `main` 后，在仓库 **`Actions` → `Pi Auto Adapt` → `Run workflow`** 可按需传入两个参数（供应商固定为 DeepSeek）：
 - `target_version`：留空查 npm `latest`，或手动指定某个版本号（如 `1.7.0`）
 - `force`：勾选后忽略「版本已是最新」和「已有 PR 覆盖」防重检查，适合首次联调或重跑
 
@@ -99,7 +98,7 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 - **AI 未能修完所有报错**：`finalize` 不会丢弃成果，而是自动把 PR 设为 **Draft PR**，并在 PR 正文里附上各项检查结果与失败日志折叠块，供人工接手在 `chore/adapt-pi` 分支上继续修复。
 - **pi 连续发布多个小版本**：已有未合并的 `chore/adapt-pi` PR 但新版本高于其目标版本时，下次定时任务会基于最新 `main` 重置 `chore/adapt-pi`、提取完整区间的增量 CHANGELOG 并直接更新原 PR，不会刷屏开多个 PR。
 - **AI 凭据失效或 CLI 崩溃**：`run-agent` 步骤直接失败报错，不会提交残缺改动。
-- **Codex 报 `unexpected argument '--full-auto'`**：新版 CLI 已移除该参数。脚本使用 `codex exec --sandbox workspace-write -c 'approval_policy="never"' -`，保留工作区写入沙箱并禁止交互式审批，不使用绕过沙箱的危险参数。
-- **Codex 报 `Not logged in`**：新版 CLI 直接读取 `CODEX_API_KEY`，只传 `OPENAI_API_KEY` 不足以完成认证。脚本会自动映射现有 Secret，不打印或落盘凭据；本地若同时设置两者，优先使用 `CODEX_API_KEY`。
-- **第三方 Key 报 401，日志却请求 `api.openai.com`**：模型名不会自动切换服务商。设置 GitHub Secret `OPENAI_BASE_URL` 后，脚本会通过 `-c` 显式选择 `pi_adapt` provider，绑定其 `base_url`、`wire_api="responses"` 和 `env_key="CODEX_API_KEY"`，关闭 OpenAI 专属认证；Key 不写进命令参数或配置文件。未设置地址时保留官方默认 provider。
-- **第三方 OpenAI 兼容端点**：Codex 使用 Responses API；仅支持 Chat Completions 的端点不能直接兼容。`OPENAI_BASE_URL` 和自定义模型名配置正确也不保证兼容，需要服务端支持相应协议。本机 Magpie 的 `127.0.0.1` 地址不能直接用于 GitHub runner；直连上游时模型名不带 Magpie 的 provider 路由前缀。
+- **未配置 `DEEPSEEK_API_KEY`**：仅在需要适配时校验，未发现新版本仍零 AI 消耗退出；不会尝试旧供应商凭据。
+- **模型 ID 无效**：检查 `PI_ADAPT_MODEL`，仅接受上述官方模型 ID，不接受路由前缀、模糊名称或 thinking 后缀。
+- **DeepSeek 报 401 / 余额不足 / 限流**：检查官方平台 Key、余额和 API 服务状态。改用官方协议不代表可以消除网络或服务端故障；失败时仍停止流程，不提交残缺改动。
+- **执行权限**：pi 的 `bash` 工具不是 Codex 工作区沙箱。只在受控仓库的 GitHub runner 中运行；适配边界由 `.github/prompts/pi-adapt.md` 约束，最终仍需人工 Review。
