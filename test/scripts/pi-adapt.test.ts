@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { CheckItemResult, PullRequestSummary } from "../../scripts/pi-adapt-core.mjs";
 import {
@@ -19,67 +20,47 @@ import {
 	findAdaptPr,
 	formatPrTargetMarker,
 	parseVersion,
+	resolveAdaptModel,
 	selectAgent,
 	truncateText,
 } from "../../scripts/pi-adapt-core.mjs";
 
-test("buildAgentEnv: maps existing OpenAI key to Codex without mutating parent environment", () => {
-	const env = { OPENAI_API_KEY: " test-key ", OPENAI_BASE_URL: "https://example.test/v1", PATH: "test-path" };
-	assert.deepEqual(buildAgentEnv("codex", env), { ...env, CODEX_API_KEY: "test-key" });
-	assert.deepEqual(env, { OPENAI_API_KEY: " test-key ", OPENAI_BASE_URL: "https://example.test/v1", PATH: "test-path" });
-	assert.deepEqual(buildAgentEnv("claude", env), env);
-	assert.deepEqual(buildAgentEnv("codex"), {});
+test("buildAgentEnv: passes DeepSeek key via environment without mutating parent", () => {
+	const env = { DEEPSEEK_API_KEY: " test-key ", PATH: "test-path" };
+	assert.deepEqual(buildAgentEnv("deepseek", env), { DEEPSEEK_API_KEY: "test-key", PATH: "test-path", PI_OFFLINE: "1" });
+	assert.deepEqual(env, { DEEPSEEK_API_KEY: " test-key ", PATH: "test-path" });
+	assert.equal(buildAgentEnv("deepseek").DEEPSEEK_API_KEY, undefined);
+	assert.ok(!buildAgentArgs("deepseek").join(" ").includes("test-key"));
 });
 
-test("buildAgentEnv: prefers native Codex key and falls back when it is blank", () => {
-	assert.equal(buildAgentEnv("codex", { CODEX_API_KEY: "native", OPENAI_API_KEY: "fallback" }).CODEX_API_KEY, "native");
-	assert.equal(buildAgentEnv("codex", { CODEX_API_KEY: "  ", OPENAI_API_KEY: "fallback" }).CODEX_API_KEY, "fallback");
-	assert.deepEqual(selectAgent({ preference: "codex", env: { CODEX_API_KEY: "native" } }), { ok: true, agent: "codex" });
-	assert.equal(selectAgent({ preference: "codex", env: { CODEX_API_KEY: " " } }).ok, false);
-});
-
-test("buildAgentArgs: Codex uses explicit workspace sandbox and reads prompt from stdin", () => {
-	const expected = ["exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"'];
-	assert.deepEqual(buildAgentArgs("codex"), [...expected, "-"]);
-	assert.deepEqual(buildAgentArgs("codex", "deepseek-v4.1-flash"), [
-		...expected, "--model", "deepseek-v4.1-flash", "-",
+test("buildAgentArgs: uses isolated non-interactive pi tools with official DeepSeek model", () => {
+	assert.deepEqual(buildAgentArgs("deepseek"), [
+		"--print", "--mode", "text", "--provider", "deepseek", "--model", "deepseek-flash",
+		"--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-approve",
+		"--tools", "read,bash,edit,write",
 	]);
-	assert.ok(!buildAgentArgs("codex").includes("--full-auto"));
+	assert.ok(buildAgentArgs("deepseek", "deepseek-v4-pro").includes("deepseek-v4-pro"));
+	// 防止 JS 调用方绕过类型声明后落回其他 CLI。
+	// @ts-expect-error Unsupported legacy provider
+	assert.throws(() => buildAgentArgs("codex"), /仅支持 deepseek/);
+	// @ts-expect-error Unsupported legacy provider
+	assert.throws(() => buildAgentEnv("claude"), /仅支持 deepseek/);
 });
 
-test("buildAgentArgs: custom Codex endpoint explicitly selects a provider without exposing credentials", () => {
-	const env = { OPENAI_BASE_URL: " https://agentrouter.org/v1/ ", OPENAI_API_KEY: "private-key" };
-	assert.deepEqual(buildAgentArgs("codex", "deepseek-v4.1-flash", env), [
-		"exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"',
-		"-c", 'model_provider="pi_adapt"',
-		"-c", 'model_providers.pi_adapt.name="PI Adapt"',
-		"-c", 'model_providers.pi_adapt.base_url="https://agentrouter.org/v1"',
-		"-c", 'model_providers.pi_adapt.wire_api="responses"',
-		"-c", 'model_providers.pi_adapt.env_key="CODEX_API_KEY"',
-		"-c", "model_providers.pi_adapt.requires_openai_auth=false",
-		"--model", "deepseek-v4.1-flash", "-",
-	]);
-	assert.deepEqual(env, { OPENAI_BASE_URL: " https://agentrouter.org/v1/ ", OPENAI_API_KEY: "private-key" });
-	assert.ok(!buildAgentArgs("codex", "", env).join(" ").includes("private-key"));
-});
-
-test("buildAgentArgs: blank endpoints preserve defaults and local HTTP endpoints are supported", () => {
-	assert.deepEqual(buildAgentArgs("codex", "", { OPENAI_BASE_URL: "  " }), buildAgentArgs("codex"));
-	assert.ok(buildAgentArgs("codex", "", { OPENAI_BASE_URL: "http://127.0.0.1:3425/v1" })
-		.includes('model_providers.pi_adapt.base_url="http://127.0.0.1:3425/v1"'));
-	assert.deepEqual(buildAgentArgs("claude", "sonnet", { OPENAI_BASE_URL: "invalid" }), buildAgentArgs("claude", "sonnet"));
-});
-
-test("buildAgentArgs: rejects malformed endpoints and credentials embedded in URLs", () => {
-	for (const url of ["invalid", "file:///tmp/api", "https://user:secret@example.test/v1", "https://example.test/v1?key=secret", "https://example.test/v1#fragment"]) {
-		assert.throws(() => buildAgentArgs("codex", "", { OPENAI_BASE_URL: url }));
+test("resolveAdaptModel: defaults to Flash and rejects stale IDs and fuzzy/provider patterns", () => {
+	assert.equal(resolveAdaptModel(), "deepseek-flash");
+	assert.equal(resolveAdaptModel("  "), "deepseek-flash");
+	assert.equal(resolveAdaptModel(" deepseek-v4-pro "), "deepseek-v4-pro");
+	for (const model of ["deepseek-v4.1-flash", "flash", "deepseek/deepseek-flash", "deepseek-flash:high", "gpt-5"]) {
+		assert.throws(() => resolveAdaptModel(model), /PI_ADAPT_MODEL/);
 	}
 });
 
-test("buildAgentArgs: Claude preserves non-interactive text output and optional model", () => {
-	const expected = ["-p", "--dangerously-skip-permissions", "--output-format", "text"];
-	assert.deepEqual(buildAgentArgs("claude"), expected);
-	assert.deepEqual(buildAgentArgs("claude", "sonnet"), [...expected, "--model", "sonnet"]);
+test("pi-adapt workflow: only wires DeepSeek credentials and reuses installed pi CLI", () => {
+	const workflow = readFileSync(new URL("../../.github/workflows/pi-adapt.yml", import.meta.url), "utf8");
+	assert.match(workflow, /DEEPSEEK_API_KEY: \$\{\{ secrets\.DEEPSEEK_API_KEY \}\}/);
+	assert.doesNotMatch(workflow, /ANTHROPIC_|CLAUDE_CODE_|OPENAI_|CODEX_|npm install -g|inputs\.agent|vars\.PI_ADAPT_AGENT/);
+	assert.match(workflow, /PI_ADAPT_AGENT: deepseek/);
 });
 
 const SAMPLE_CHANGELOG = [
@@ -208,27 +189,16 @@ test("decideAdapt: handles up-to-date, new version, PR dedup, stale PR update an
 	assert.equal(invalid.reason, "invalid-version");
 });
 
-test("selectAgent: auto prefers Claude, falls back to Codex, honors explicit overrides", () => {
-	assert.deepEqual(
-		selectAgent({ preference: "auto", env: { ANTHROPIC_API_KEY: "k1", OPENAI_API_KEY: "k2" } }),
-		{ ok: true, agent: "claude" },
-	);
-	assert.deepEqual(
-		selectAgent({ preference: "auto", env: { CLAUDE_CODE_OAUTH_TOKEN: "tok" } }),
-		{ ok: true, agent: "claude" },
-	);
-	assert.deepEqual(
-		selectAgent({ preference: "auto", env: { OPENAI_API_KEY: "k2" } }),
-		{ ok: true, agent: "codex" },
-	);
-	assert.equal(selectAgent({ preference: "auto", env: {} }).ok, false);
-
-	assert.deepEqual(
-		selectAgent({ preference: "codex", env: { ANTHROPIC_API_KEY: "k1", OPENAI_API_KEY: "k2" } }),
-		{ ok: true, agent: "codex" },
-	);
-	assert.equal(selectAgent({ preference: "claude", env: { OPENAI_API_KEY: "k2" } }).ok, false);
-	assert.equal(selectAgent({ preference: "gemini", env: { ANTHROPIC_API_KEY: "k1" } }).ok, false);
+test("selectAgent: requires official DeepSeek key and never falls back to legacy providers", () => {
+	assert.deepEqual(selectAgent({ env: { DEEPSEEK_API_KEY: "key" } }), { ok: true, agent: "deepseek" });
+	assert.deepEqual(selectAgent({ preference: " DeepSeek ", env: { DEEPSEEK_API_KEY: "key" } }), { ok: true, agent: "deepseek" });
+	assert.deepEqual(selectAgent({ preference: "", env: { DEEPSEEK_API_KEY: "key" } }), { ok: true, agent: "deepseek" });
+	assert.equal(selectAgent().ok, false);
+	assert.equal(selectAgent({ env: { DEEPSEEK_API_KEY: " " } }).ok, false);
+	assert.equal(selectAgent({ env: { OPENAI_API_KEY: "old", ANTHROPIC_API_KEY: "old" } }).ok, false);
+	for (const preference of ["auto", "codex", "claude", "gemini"]) {
+		assert.equal(selectAgent({ preference, env: { DEEPSEEK_API_KEY: "key" } }).ok, false);
+	}
 });
 
 test("truncateText & assemblePrompt: injects dynamic context and handles missing changelog", () => {
@@ -294,8 +264,8 @@ test("buildPrBody & buildEmailSummary: embeds target marker, report, and collaps
 		fromVersion: "1.6.0",
 		toVersion: "1.7.0",
 		tuiVersion: "1.7.0",
-		agent: "claude",
-		model: "claude-sonnet-4-5",
+		agent: "deepseek",
+		model: "deepseek-flash",
 		hasSourceChanges: true,
 		changedFiles: ["package.json", "src/ui/app.ts"],
 		checks,

@@ -2,7 +2,7 @@ name: Pi Auto Adapt
 
 # 定时检测 npm 上 @earendil-works/pi-coding-agent 的新版本：
 #   1. 无新版本或已有未合并 PR 覆盖该版本时直接退出（0 AI 消耗，约 10 秒结束）
-#   2. 有新版本时自动准备分支与增量上下文，调用 Claude Code 或 Codex 分析并适配
+#   2. 有新版本时自动准备分支与增量上下文，通过 pi CLI 直连 DeepSeek 官方平台分析并适配
 #   3. 统一复用 scripts/checks.mjs 跑门禁，开正式 PR（全过）或 Draft PR（仍有失败项）
 #   4. 合并 PR 后，main 的 package.json 即成为新的已适配版本基线
 #
@@ -12,14 +12,6 @@ on:
     - cron: "0 */6 * * *"
   workflow_dispatch:
     inputs:
-      agent:
-        description: "AI 引擎选择（auto 优先 Claude，其次 Codex）"
-        type: choice
-        default: auto
-        options:
-          - auto
-          - claude
-          - codex
       target_version:
         description: "指定目标 pi 版本（例如 1.7.0；留空则自动检查 npm latest）"
         type: string
@@ -64,13 +56,11 @@ jobs:
         id: check
         env:
           GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
-          PI_ADAPT_AGENT: ${{ inputs.agent || vars.PI_ADAPT_AGENT || 'auto' }}
+          PI_ADAPT_AGENT: deepseek
           PI_ADAPT_MODEL: ${{ vars.PI_ADAPT_MODEL || '' }}
           PI_ADAPT_TARGET_VERSION: ${{ inputs.target_version || '' }}
           PI_ADAPT_FORCE: ${{ inputs.force && 'true' || 'false' }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: node scripts/pi-adapt.mjs check
 
       # Step 2：重置 chore/adapt-pi、升级 pi 依赖、提取增量 CHANGELOG、跑基线检查并拼装 Prompt
@@ -79,27 +69,14 @@ jobs:
         if: steps.check.outputs.should_run == 'true'
         run: node scripts/pi-adapt.mjs prepare
 
-      # 仅按实际选中的引擎安装对应 CLI
-      - name: Install Claude Code CLI
-        if: steps.check.outputs.should_run == 'true' && steps.check.outputs.agent == 'claude'
-        run: npm install -g @anthropic-ai/claude-code
-
-      - name: Install Codex CLI
-        if: steps.check.outputs.should_run == 'true' && steps.check.outputs.agent == 'codex'
-        run: npm install -g @openai/codex
-
-      # Step 3：非交互式运行 AI Coding Agent
-      - name: Run AI coding agent
+      # Step 3：复用 prepare 安装的 pi CLI，直连 DeepSeek 官方 Chat Completions
+      - name: Run DeepSeek coding agent
         id: agent
         if: steps.check.outputs.should_run == 'true'
         env:
-          PI_ADAPT_AGENT: ${{ steps.check.outputs.agent }}
+          PI_ADAPT_AGENT: deepseek
           PI_ADAPT_MODEL: ${{ vars.PI_ADAPT_MODEL || '' }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: node scripts/pi-adapt.mjs run-agent
 
       # Step 4：复用 scripts/checks.mjs 跑全套代码门禁并生成提交消息与 PR 正文

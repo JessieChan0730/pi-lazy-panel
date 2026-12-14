@@ -184,70 +184,44 @@ export function decideAdapt({ currentVersion, latestVersion, existingPr, force =
 	};
 }
 
-/**
- * 按配置与可用凭据选择 AI 引擎：
- *   - `auto`（默认）：优先 Claude Code，其次 Codex
- *   - `claude`：要求 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN
- *   - `codex`：要求 CODEX_API_KEY 或 OPENAI_API_KEY
- */
-export function selectAgent({ preference = "auto", env = {} } = {}) {
-	const pref = (preference || "auto").trim().toLowerCase();
-	const hasClaude = Boolean(env.ANTHROPIC_API_KEY?.trim() || env.CLAUDE_CODE_OAUTH_TOKEN?.trim());
-	const hasCodex = Boolean(env.CODEX_API_KEY?.trim() || env.OPENAI_API_KEY?.trim());
+export const DEFAULT_ADAPT_MODEL = "deepseek-flash";
+const DEEPSEEK_MODELS = new Set([DEFAULT_ADAPT_MODEL, "deepseek-v4-pro"]);
 
-	if (pref === "claude") {
-		if (hasClaude) return { ok: true, agent: "claude" };
-		return { ok: false, error: "已指定 claude 引擎，但未配置 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN。" };
+/** 目前只支持 DeepSeek 官方平台，不回退到其他供应商的凭据。 */
+export function selectAgent({ preference = "deepseek", env = {} } = {}) {
+	const pref = (preference?.trim() || "deepseek").toLowerCase();
+	if (pref !== "deepseek") {
+		return { ok: false, error: `不支持的引擎选项 "${preference}"，目前仅支持 deepseek。` };
 	}
-	if (pref === "codex") {
-		if (hasCodex) return { ok: true, agent: "codex" };
-		return { ok: false, error: "已指定 codex 引擎，但未配置 CODEX_API_KEY 或 OPENAI_API_KEY。" };
+	if (!env.DEEPSEEK_API_KEY?.trim()) {
+		return { ok: false, error: "未配置 DEEPSEEK_API_KEY，请使用 DeepSeek 官方平台的 API Key。" };
 	}
-	if (pref === "auto") {
-		if (hasClaude) return { ok: true, agent: "claude" };
-		if (hasCodex) return { ok: true, agent: "codex" };
-		return {
-			ok: false,
-			error: "未检测到任何可用的 AI 凭据：请至少配置 ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN 或 CODEX_API_KEY / OPENAI_API_KEY。",
-		};
-	}
-	return { ok: false, error: `不支持的引擎选项 "${preference}"，可选值为 auto / claude / codex。` };
+	return { ok: true, agent: "deepseek" };
 }
 
-/** 新版 Codex 直接读取 CODEX_API_KEY；兼容现有 OPENAI_API_KEY Secret，不落盘、不打印凭据。 */
+/** 使用官方模型 ID，拒绝旧中转站名称以及 pi CLI 的模糊模型匹配。 */
+export function resolveAdaptModel(model = "") {
+	const id = model.trim() || DEFAULT_ADAPT_MODEL;
+	if (!DEEPSEEK_MODELS.has(id)) {
+		throw new Error(`不支持的 DeepSeek 模型 "${id}"，请将 PI_ADAPT_MODEL 设为 deepseek-flash / deepseek-v4-pro 或留空。`);
+	}
+	return id;
+}
+
+/** Key 只经环境变量传递；离线模式仅禁止自动目录刷新，不禁止模型请求。 */
 export function buildAgentEnv(agent, env = {}) {
-	const result = { ...env };
-	if (agent === "codex") {
-		const key = env.CODEX_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
-		if (key) result.CODEX_API_KEY = key;
-	}
-	return result;
+	if (agent !== "deepseek") throw new Error("目前仅支持 deepseek。");
+	return { ...env, DEEPSEEK_API_KEY: env.DEEPSEEK_API_KEY?.trim(), PI_OFFLINE: "1" };
 }
 
-/** 非交互式 agent 参数；Codex 显式保留工作区沙箱，不依赖已移除的 --full-auto。 */
-export function buildAgentArgs(agent, model = "", env = {}) {
-	const args = agent === "claude"
-		? ["-p", "--dangerously-skip-permissions", "--output-format", "text"]
-		: ["exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"'];
-	const baseUrl = env.OPENAI_BASE_URL?.trim();
-	if (agent === "codex" && baseUrl) {
-		const url = new URL(baseUrl);
-		if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-			throw new Error("OPENAI_BASE_URL 必须是无凭据、查询参数和片段的 HTTP(S) API 基础地址。");
-		}
-		// 模型名不会切换 provider；显式绑定端点与 Key，避免第三方凭据发往 OpenAI。
-		args.push(
-			"-c", 'model_provider="pi_adapt"',
-			"-c", 'model_providers.pi_adapt.name="PI Adapt"',
-			"-c", `model_providers.pi_adapt.base_url=${JSON.stringify(baseUrl.replace(/\/+$/, ""))}`,
-			"-c", 'model_providers.pi_adapt.wire_api="responses"',
-			"-c", 'model_providers.pi_adapt.env_key="CODEX_API_KEY"',
-			"-c", "model_providers.pi_adapt.requires_openai_auth=false",
-		);
-	}
-	if (model) args.push("--model", model);
-	if (agent === "codex") args.push("-");
-	return args;
+/** 使用 pi 的工具循环直连 DeepSeek Chat Completions，不经过 Codex / Claude CLI。 */
+export function buildAgentArgs(agent, model = "") {
+	if (agent !== "deepseek") throw new Error("目前仅支持 deepseek。");
+	return [
+		"--print", "--mode", "text", "--provider", "deepseek", "--model", resolveAdaptModel(model),
+		"--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-approve",
+		"--tools", "read,bash,edit,write",
+	];
 }
 
 /** 超长日志按头尾保留截断，避免撑爆 Prompt 或 GitHub PR 65536 字符上限。 */

@@ -48,9 +48,11 @@ export interface AdaptDecision {
 	existingPrTarget?: string;
 }
 
-export type AgentName = "claude" | "codex";
+export type AgentName = "deepseek";
+export const DEFAULT_ADAPT_MODEL: string;
+export function resolveAdaptModel(model?: string): string;
 
-export function buildAgentArgs(agent: AgentName, model?: string, env?: Record<string, string | undefined>): string[];
+export function buildAgentArgs(agent: AgentName, model?: string): string[];
 export function buildAgentEnv(agent: AgentName, env?: Record<string, string | undefined>): Record<string, string | undefined>;
 
 export type AgentSelection =
