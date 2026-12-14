@@ -225,10 +225,26 @@ export function buildAgentEnv(agent, env = {}) {
 }
 
 /** 非交互式 agent 参数；Codex 显式保留工作区沙箱，不依赖已移除的 --full-auto。 */
-export function buildAgentArgs(agent, model = "") {
+export function buildAgentArgs(agent, model = "", env = {}) {
 	const args = agent === "claude"
 		? ["-p", "--dangerously-skip-permissions", "--output-format", "text"]
 		: ["exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"'];
+	const baseUrl = env.OPENAI_BASE_URL?.trim();
+	if (agent === "codex" && baseUrl) {
+		const url = new URL(baseUrl);
+		if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+			throw new Error("OPENAI_BASE_URL 必须是无凭据、查询参数和片段的 HTTP(S) API 基础地址。");
+		}
+		// 模型名不会切换 provider；显式绑定端点与 Key，避免第三方凭据发往 OpenAI。
+		args.push(
+			"-c", 'model_provider="pi_adapt"',
+			"-c", 'model_providers.pi_adapt.name="PI Adapt"',
+			"-c", `model_providers.pi_adapt.base_url=${JSON.stringify(baseUrl.replace(/\/+$/, ""))}`,
+			"-c", 'model_providers.pi_adapt.wire_api="responses"',
+			"-c", 'model_providers.pi_adapt.env_key="CODEX_API_KEY"',
+			"-c", "model_providers.pi_adapt.requires_openai_auth=false",
+		);
+	}
 	if (model) args.push("--model", model);
 	if (agent === "codex") args.push("-");
 	return args;

@@ -408,7 +408,7 @@ async function cmdRunAgent() {
 
 	const isWin = process.platform === "win32";
 	const command = isWin ? `${agent}.cmd` : agent;
-	const args = buildAgentArgs(agent, model);
+	const args = buildAgentArgs(agent, model, process.env);
 
 	console.log(`[pi-adapt:run-agent] 启动 ${agent}${model ? ` (model: ${model})` : ""}，超时 ${(timeoutMs / 60000).toFixed(0)} 分钟...`);
 	const result = await runCommand(command, args, {

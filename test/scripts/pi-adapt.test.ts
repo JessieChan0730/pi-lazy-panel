@@ -47,6 +47,35 @@ test("buildAgentArgs: Codex uses explicit workspace sandbox and reads prompt fro
 	assert.ok(!buildAgentArgs("codex").includes("--full-auto"));
 });
 
+test("buildAgentArgs: custom Codex endpoint explicitly selects a provider without exposing credentials", () => {
+	const env = { OPENAI_BASE_URL: " https://agentrouter.org/v1/ ", OPENAI_API_KEY: "private-key" };
+	assert.deepEqual(buildAgentArgs("codex", "deepseek-v4.1-flash", env), [
+		"exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"',
+		"-c", 'model_provider="pi_adapt"',
+		"-c", 'model_providers.pi_adapt.name="PI Adapt"',
+		"-c", 'model_providers.pi_adapt.base_url="https://agentrouter.org/v1"',
+		"-c", 'model_providers.pi_adapt.wire_api="responses"',
+		"-c", 'model_providers.pi_adapt.env_key="CODEX_API_KEY"',
+		"-c", "model_providers.pi_adapt.requires_openai_auth=false",
+		"--model", "deepseek-v4.1-flash", "-",
+	]);
+	assert.deepEqual(env, { OPENAI_BASE_URL: " https://agentrouter.org/v1/ ", OPENAI_API_KEY: "private-key" });
+	assert.ok(!buildAgentArgs("codex", "", env).join(" ").includes("private-key"));
+});
+
+test("buildAgentArgs: blank endpoints preserve defaults and local HTTP endpoints are supported", () => {
+	assert.deepEqual(buildAgentArgs("codex", "", { OPENAI_BASE_URL: "  " }), buildAgentArgs("codex"));
+	assert.ok(buildAgentArgs("codex", "", { OPENAI_BASE_URL: "http://127.0.0.1:3425/v1" })
+		.includes('model_providers.pi_adapt.base_url="http://127.0.0.1:3425/v1"'));
+	assert.deepEqual(buildAgentArgs("claude", "sonnet", { OPENAI_BASE_URL: "invalid" }), buildAgentArgs("claude", "sonnet"));
+});
+
+test("buildAgentArgs: rejects malformed endpoints and credentials embedded in URLs", () => {
+	for (const url of ["invalid", "file:///tmp/api", "https://user:secret@example.test/v1", "https://example.test/v1?key=secret", "https://example.test/v1#fragment"]) {
+		assert.throws(() => buildAgentArgs("codex", "", { OPENAI_BASE_URL: url }));
+	}
+});
+
 test("buildAgentArgs: Claude preserves non-interactive text output and optional model", () => {
 	const expected = ["-p", "--dangerously-skip-permissions", "--output-format", "text"];
 	assert.deepEqual(buildAgentArgs("claude"), expected);
