@@ -99,3 +99,5 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 - **AI 未能修完所有报错**：`finalize` 不会丢弃成果，而是自动把 PR 设为 **Draft PR**，并在 PR 正文里附上各项检查结果与失败日志折叠块，供人工接手在 `chore/adapt-pi` 分支上继续修复。
 - **pi 连续发布多个小版本**：已有未合并的 `chore/adapt-pi` PR 但新版本高于其目标版本时，下次定时任务会基于最新 `main` 重置 `chore/adapt-pi`、提取完整区间的增量 CHANGELOG 并直接更新原 PR，不会刷屏开多个 PR。
 - **AI 凭据失效或 CLI 崩溃**：`run-agent` 步骤直接失败报错，不会提交残缺改动。
+- **Codex 报 `unexpected argument '--full-auto'`**：新版 CLI 已移除该参数。脚本使用 `codex exec --sandbox workspace-write -c 'approval_policy="never"' -`，保留工作区写入沙箱并禁止交互式审批，不使用绕过沙箱的危险参数。
+- **第三方 OpenAI 兼容端点**：Codex 使用 Responses API；仅支持 Chat Completions 的端点不能直接兼容。`OPENAI_BASE_URL` 和自定义模型名配置正确也不保证兼容，需要服务端支持相应协议。

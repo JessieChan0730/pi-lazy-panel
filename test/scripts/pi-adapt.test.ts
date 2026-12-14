@@ -5,6 +5,7 @@ import {
 	ADAPT_BRANCH,
 	ADAPT_LABEL,
 	assemblePrompt,
+	buildAgentArgs,
 	buildCommitMessage,
 	buildEmailSummary,
 	buildPrBody,
@@ -20,6 +21,21 @@ import {
 	selectAgent,
 	truncateText,
 } from "../../scripts/pi-adapt-core.mjs";
+
+test("buildAgentArgs: Codex uses explicit workspace sandbox and reads prompt from stdin", () => {
+	const expected = ["exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"'];
+	assert.deepEqual(buildAgentArgs("codex"), [...expected, "-"]);
+	assert.deepEqual(buildAgentArgs("codex", "deepseek-v4.1-flash"), [
+		...expected, "--model", "deepseek-v4.1-flash", "-",
+	]);
+	assert.ok(!buildAgentArgs("codex").includes("--full-auto"));
+});
+
+test("buildAgentArgs: Claude preserves non-interactive text output and optional model", () => {
+	const expected = ["-p", "--dangerously-skip-permissions", "--output-format", "text"];
+	assert.deepEqual(buildAgentArgs("claude"), expected);
+	assert.deepEqual(buildAgentArgs("claude", "sonnet"), [...expected, "--model", "sonnet"]);
+});
 
 const SAMPLE_CHANGELOG = [
 	"# Changelog",
