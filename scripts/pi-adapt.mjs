@@ -20,7 +20,6 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { executeChecks, git } from "./checks.mjs";
 import {
 	ADAPT_BRANCH,
 	PI_CODING_AGENT_PKG,
@@ -210,6 +209,15 @@ function parseArgs(argv) {
 	return { flags, positional };
 }
 
+/** 在仓库根目录同步执行 git，不依赖 node_modules（供 check/prepare 使用）。 */
+function runGit(args) {
+	const result = spawnSync("git", args, { cwd: ROOT, encoding: "utf8" });
+	if (result.status !== 0) {
+		throw new Error(`git ${args.join(" ")} 失败：${result.stderr.trim()}`);
+	}
+	return result.stdout.split(/\r?\n/).filter(Boolean);
+}
+
 /** 从 `git status --porcelain=v1 -z -uall` 精确提取工作区所有改动与新增文件路径。 */
 function listWorkingTreeChanges() {
 	const result = spawnSync("git", ["status", "--porcelain=v1", "-z", "-uall"], { cwd: ROOT, encoding: "utf8" });
@@ -308,7 +316,7 @@ async function cmdPrepare(args) {
 
 	if (!flags["no-git"]) {
 		console.log(`[pi-adapt:prepare] 基于当前 HEAD 重置分支 ${ADAPT_BRANCH}`);
-		git(["checkout", "-B", ADAPT_BRANCH]);
+		runGit(["checkout", "-B", ADAPT_BRANCH]);
 	}
 
 	// 更新 package.json 中的 pi 依赖版本，保持 tab 缩进与末尾换行
@@ -449,6 +457,9 @@ async function cmdFinalize() {
 		`（源码/文档改动：${classified.hasSourceChanges ? "是" : "仅版本基线"}）。`,
 	);
 
+	// 延迟导入 checks.mjs（它依赖 eslint，只有在 prepare 执行完 npm install 后才存在），
+	// 保证 check 阶段在未装依赖的干净 runner 上也能秒退。
+	const { executeChecks } = await import("./checks.mjs");
 	// 复用 checks.mjs 的五项代码门禁（提交消息由本脚本按 Conventional Commits 统一生成）
 	const { ok: checksPassed, results, durationMs } = await executeChecks({
 		commits: [],
