@@ -934,7 +934,8 @@ test("importSession: copies into the session folder (renaming on clashes) and sw
 	const dir = tempDir(t);
 	const s = makeSession(dir);
 	const source = makeSession(mkdtempSync(join(dir, "elsewhere-")));
-	const fake = fakeCtx(SessionManager.open(s.file));
+	// pi 1.8 起 SessionManager.open 不再从文件所在目录推断会话目录，必须显式传 sessionDir（这里是测试用的临时会话目录）。
+	const fake = fakeCtx(SessionManager.open(s.file, dir));
 	const ctx = { ...fake.ctx, cwd: dir } as unknown as ImportContext;
 
 	const dest = join(dir, basename(source.file));
@@ -976,7 +977,7 @@ test("importSession: bad input is refused before pi is touched, and a copy is re
 	const dir = tempDir(t);
 	const s = makeSession(dir);
 	const outside = mkdtempSync(join(dir, "outside-"));
-	const fake = fakeCtx(SessionManager.open(s.file));
+	const fake = fakeCtx(SessionManager.open(s.file, dir));
 	const ctx = { ...fake.ctx, cwd: outside } as unknown as ImportContext;
 	const filesBefore = readdirSync(dir).sort();
 
@@ -993,7 +994,7 @@ test("importSession: bad input is refused before pi is touched, and a copy is re
 
 	// the switch is cancelled (an extension vetoed it): the copy goes away too
 	const source = makeSession(mkdtempSync(join(outside, "src-")));
-	const cancelling = fakeCtx(SessionManager.open(s.file), { cancelSwitch: true });
+	const cancelling = fakeCtx(SessionManager.open(s.file, dir), { cancelSwitch: true });
 	await assert.rejects(importSession({ ...cancelling.ctx, cwd: outside } as unknown as ImportContext, source.file), /cancelled/);
 	assert.equal(existsSync(join(dir, basename(source.file))), false);
 });
