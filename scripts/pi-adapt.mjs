@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * CLI 编排脚本：供 `.github/workflows/pi-adapt.yml` 分步调用，自动检测 pi 新版本、
- * 准备上下文、调用 AI Coding Agent（Claude Code / Codex）并运行仓库门禁检查。
+ * 准备上下文、通过 pi CLI 调用 DeepSeek 官方平台并运行仓库门禁检查。
  *
  * 子命令：
  *   node scripts/pi-adapt.mjs check [--target X.Y.Z] [--force]
@@ -36,6 +36,7 @@ import {
 	extractIncrementalChangelog,
 	findAdaptPr,
 	parseVersion,
+	resolveAdaptModel,
 	selectAgent,
 } from "./pi-adapt-core.mjs";
 
@@ -270,7 +271,9 @@ async function cmdCheck(args) {
 	console.log(`[pi-adapt:check] ${decision.message}`);
 
 	let agent = "";
+	let model = "";
 	if (decision.shouldRun) {
+		model = resolveAdaptModel(process.env.PI_ADAPT_MODEL);
 		const selection = selectAgent({ preference: process.env.PI_ADAPT_AGENT, env: process.env });
 		if (!selection.ok) {
 			if (flags["dry-run"]) {
@@ -294,7 +297,7 @@ async function cmdCheck(args) {
 		existingPrNumber: decision.existingPrNumber ?? null,
 		existingPrTarget: decision.existingPrTarget ?? null,
 		agent,
-		model: process.env.PI_ADAPT_MODEL?.trim() || "",
+		model,
 	};
 	saveState(state);
 
@@ -387,14 +390,14 @@ async function cmdPrepare(args) {
 	console.log(`[pi-adapt:prepare] 已生成临时 Prompt：${promptPath}`);
 }
 
-/** Step 3: 非交互式调用所选 AI Coding Agent（Claude Code 或 Codex）。 */
+/** Step 3: 使用已安装的 pi CLI 非交互式调用 DeepSeek 官方平台。 */
 async function cmdRunAgent() {
 	const state = loadState();
 	if (!state.promptPath || !existsSync(state.promptPath)) {
 		throw new Error("找不到临时 Prompt 文件，请先执行 prepare。");
 	}
 	const selection = selectAgent({
-		preference: process.env.PI_ADAPT_AGENT || state.agent || "auto",
+		preference: process.env.PI_ADAPT_AGENT || state.agent || "deepseek",
 		env: process.env,
 	});
 	if (!selection.ok) {
@@ -402,21 +405,27 @@ async function cmdRunAgent() {
 	}
 
 	const agent = selection.agent;
-	const model = process.env.PI_ADAPT_MODEL?.trim() || state.model || "";
+	const model = resolveAdaptModel(process.env.PI_ADAPT_MODEL?.trim() || state.model || "");
 	const prompt = readFileSync(state.promptPath, "utf8");
 	const timeoutMs = Number(process.env.PI_ADAPT_AGENT_TIMEOUT_MS) || DEFAULT_AGENT_TIMEOUT_MS;
 
-	const isWin = process.platform === "win32";
-	const command = isWin ? `${agent}.cmd` : agent;
-	const args = buildAgentArgs(agent, model, process.env);
+	// 直接用 Node 启动包声明的 CLI，Windows 无需 .cmd / shell，也无需全局安装。
+	const piPackageDir = join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent");
+	const piPackage = JSON.parse(readFileSync(join(piPackageDir, "package.json"), "utf8"));
+	const cliPath = join(piPackageDir, piPackage.bin.pi);
+	const args = [cliPath, ...buildAgentArgs(agent, model)];
+
+	// 不读取本机 auth.json / models.json / 插件配置，保证请求走内置 DeepSeek 官方端点。
+	const agentDir = join(workdir(), "agent");
+	rmSync(agentDir, { recursive: true, force: true });
+	mkdirSync(agentDir, { recursive: true });
 
 	console.log(`[pi-adapt:run-agent] 启动 ${agent}${model ? ` (model: ${model})` : ""}，超时 ${(timeoutMs / 60000).toFixed(0)} 分钟...`);
-	const result = await runCommand(command, args, {
+	const result = await runCommand(process.execPath, args, {
 		input: prompt,
-		env: buildAgentEnv(agent, process.env),
+		env: { ...buildAgentEnv(agent, process.env), PI_CODING_AGENT_DIR: agentDir },
 		stream: true,
 		timeoutMs,
-		shell: isWin,
 	});
 
 	saveState({ ...state, agent, model, agentExitCode: result.code });
