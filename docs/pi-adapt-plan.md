@@ -23,7 +23,7 @@ pi 的更新迭代很快，每次版本升级都可能引入 API 变更或值得
 | 文件 | 职责 |
 | :--- | :--- |
 | `.github/prompts/pi-adapt.md` | **AI 边界与适配规范（Prompt 模板）**，独立 Markdown 文件，便于随时审阅与调整边界规则，无需改动脚本代码 |
-| `.github/workflows/pi-adapt.yml` | GitHub Actions 定时工作流（`schedule` 每 6 小时执行一次 + `workflow_dispatch` 手动触发） |
+| `.github/workflows/pi-adapt.yml` | GitHub Actions 定时工作流（`schedule` 每天北京时间 13:00 / 00:00 执行 + `workflow_dispatch` 手动触发） |
 | `scripts/pi-adapt-core.mjs` + `.d.mts` | 纯函数核心：semver 比较、增量 CHANGELOG 提取、触发与防重判断、Agent 选择、Prompt 拼装、Commit / PR 标题与正文生成 |
 | `scripts/pi-adapt.mjs` | CLI 编排脚本，供 workflow 分步调用：`check` / `prepare` / `run-agent` / `finalize` |
 | `test/scripts/pi-adapt.test.ts` | 针对 `pi-adapt-core.mjs` 的单元测试（纳入 `npm test` 和现有 CI） |
@@ -37,7 +37,7 @@ pi 的更新迭代很快，每次版本升级都可能引入 API 变更或值得
 Step 1: 检查新版本（scripts/pi-adapt.mjs check）
   ├─ 读 main 分支 package.json 的 devDependencies["@earendil-works/pi-coding-agent"] 作为当前已适配版本
   ├─ 请求 npm registry 获取最新版 pi-coding-agent 及其配套的 pi-tui 版本
-  ├─ 查询当前仓库是否已有 label=pi-adapt 的未合并 PR（从 PR 正文的隐藏标记读取它已覆盖的目标版本）
+  ├─ 查询当前仓库是否已有 chore/adapt-pi 分支或 label=deepseek 且带版本标记的未合并 PR（兼容旧 pi-adapt 标签，从 PR 正文的隐藏标记读取它已覆盖的目标版本）
   └─ 决策：
       ├─ 最新版 <= 当前已适配版本            → 退出（0 AI 消耗，约 10 秒结束）
       ├─ 已有未合并 PR 且目标版本 >= 最新版   → 退出（避免定时任务重复烧 token）
