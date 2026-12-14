@@ -51,6 +51,7 @@ export interface AdaptDecision {
 export type AgentName = "claude" | "codex";
 
 export function buildAgentArgs(agent: AgentName, model?: string): string[];
+export function buildAgentEnv(agent: AgentName, env?: Record<string, string | undefined>): Record<string, string | undefined>;
 
 export type AgentSelection =
 	| { ok: true; agent: AgentName }

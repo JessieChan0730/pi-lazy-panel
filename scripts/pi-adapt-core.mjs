@@ -188,12 +188,12 @@ export function decideAdapt({ currentVersion, latestVersion, existingPr, force =
  * 按配置与可用凭据选择 AI 引擎：
  *   - `auto`（默认）：优先 Claude Code，其次 Codex
  *   - `claude`：要求 ANTHROPIC_API_KEY 或 CLAUDE_CODE_OAUTH_TOKEN
- *   - `codex`：要求 OPENAI_API_KEY
+ *   - `codex`：要求 CODEX_API_KEY 或 OPENAI_API_KEY
  */
 export function selectAgent({ preference = "auto", env = {} } = {}) {
 	const pref = (preference || "auto").trim().toLowerCase();
 	const hasClaude = Boolean(env.ANTHROPIC_API_KEY?.trim() || env.CLAUDE_CODE_OAUTH_TOKEN?.trim());
-	const hasCodex = Boolean(env.OPENAI_API_KEY?.trim());
+	const hasCodex = Boolean(env.CODEX_API_KEY?.trim() || env.OPENAI_API_KEY?.trim());
 
 	if (pref === "claude") {
 		if (hasClaude) return { ok: true, agent: "claude" };
@@ -201,17 +201,27 @@ export function selectAgent({ preference = "auto", env = {} } = {}) {
 	}
 	if (pref === "codex") {
 		if (hasCodex) return { ok: true, agent: "codex" };
-		return { ok: false, error: "已指定 codex 引擎，但未配置 OPENAI_API_KEY。" };
+		return { ok: false, error: "已指定 codex 引擎，但未配置 CODEX_API_KEY 或 OPENAI_API_KEY。" };
 	}
 	if (pref === "auto") {
 		if (hasClaude) return { ok: true, agent: "claude" };
 		if (hasCodex) return { ok: true, agent: "codex" };
 		return {
 			ok: false,
-			error: "未检测到任何可用的 AI 凭据：请至少配置 ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN 或 OPENAI_API_KEY。",
+			error: "未检测到任何可用的 AI 凭据：请至少配置 ANTHROPIC_API_KEY / CLAUDE_CODE_OAUTH_TOKEN 或 CODEX_API_KEY / OPENAI_API_KEY。",
 		};
 	}
 	return { ok: false, error: `不支持的引擎选项 "${preference}"，可选值为 auto / claude / codex。` };
+}
+
+/** 新版 Codex 直接读取 CODEX_API_KEY；兼容现有 OPENAI_API_KEY Secret，不落盘、不打印凭据。 */
+export function buildAgentEnv(agent, env = {}) {
+	const result = { ...env };
+	if (agent === "codex") {
+		const key = env.CODEX_API_KEY?.trim() || env.OPENAI_API_KEY?.trim();
+		if (key) result.CODEX_API_KEY = key;
+	}
+	return result;
 }
 
 /** 非交互式 agent 参数；Codex 显式保留工作区沙箱，不依赖已移除的 --full-auto。 */

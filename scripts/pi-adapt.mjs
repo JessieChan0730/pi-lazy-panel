@@ -26,6 +26,7 @@ import {
 	PI_TUI_PKG,
 	assemblePrompt,
 	buildAgentArgs,
+	buildAgentEnv,
 	buildCommitMessage,
 	buildEmailSummary,
 	buildPrBody,
@@ -139,10 +140,11 @@ async function fetchOpenPulls(repo, token) {
 }
 
 /** 执行子进程并收集 stdout + stderr（可选流式透传到当前终端）。 */
-function runCommand(command, args, { input, stream = false, timeoutMs = 0, shell = false } = {}) {
+function runCommand(command, args, { input, stream = false, timeoutMs = 0, shell = false, env = process.env } = {}) {
 	return new Promise((resolve) => {
 		const child = spawn(command, args, {
 			cwd: ROOT,
+			env,
 			stdio: ["pipe", "pipe", "pipe"],
 			windowsHide: true,
 			shell,
@@ -411,6 +413,7 @@ async function cmdRunAgent() {
 	console.log(`[pi-adapt:run-agent] 启动 ${agent}${model ? ` (model: ${model})` : ""}，超时 ${(timeoutMs / 60000).toFixed(0)} 分钟...`);
 	const result = await runCommand(command, args, {
 		input: prompt,
+		env: buildAgentEnv(agent, process.env),
 		stream: true,
 		timeoutMs,
 		shell: isWin,
