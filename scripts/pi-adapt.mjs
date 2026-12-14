@@ -25,6 +25,7 @@ import {
 	PI_CODING_AGENT_PKG,
 	PI_TUI_PKG,
 	assemblePrompt,
+	buildAgentArgs,
 	buildCommitMessage,
 	buildEmailSummary,
 	buildPrBody,
@@ -404,18 +405,8 @@ async function cmdRunAgent() {
 	const timeoutMs = Number(process.env.PI_ADAPT_AGENT_TIMEOUT_MS) || DEFAULT_AGENT_TIMEOUT_MS;
 
 	const isWin = process.platform === "win32";
-	let command;
-	let args;
-	if (agent === "claude") {
-		command = isWin ? "claude.cmd" : "claude";
-		args = ["-p", "--dangerously-skip-permissions", "--output-format", "text"];
-		if (model) args.push("--model", model);
-	} else {
-		command = isWin ? "codex.cmd" : "codex";
-		args = ["exec", "--full-auto"];
-		if (model) args.push("--model", model);
-		args.push("-");
-	}
+	const command = isWin ? `${agent}.cmd` : agent;
+	const args = buildAgentArgs(agent, model);
 
 	console.log(`[pi-adapt:run-agent] 启动 ${agent}${model ? ` (model: ${model})` : ""}，超时 ${(timeoutMs / 60000).toFixed(0)} 分钟...`);
 	const result = await runCommand(command, args, {

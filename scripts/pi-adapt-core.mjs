@@ -214,6 +214,16 @@ export function selectAgent({ preference = "auto", env = {} } = {}) {
 	return { ok: false, error: `不支持的引擎选项 "${preference}"，可选值为 auto / claude / codex。` };
 }
 
+/** 非交互式 agent 参数；Codex 显式保留工作区沙箱，不依赖已移除的 --full-auto。 */
+export function buildAgentArgs(agent, model = "") {
+	const args = agent === "claude"
+		? ["-p", "--dangerously-skip-permissions", "--output-format", "text"]
+		: ["exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"'];
+	if (model) args.push("--model", model);
+	if (agent === "codex") args.push("-");
+	return args;
+}
+
 /** 超长日志按头尾保留截断，避免撑爆 Prompt 或 GitHub PR 65536 字符上限。 */
 export function truncateText(text, maxChars = 12000) {
 	const normalized = (text ?? "").trim();
