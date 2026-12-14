@@ -63,6 +63,16 @@ test("pi-adapt workflow: only wires DeepSeek credentials and reuses installed pi
 	assert.match(workflow, /PI_ADAPT_AGENT: deepseek/);
 });
 
+test("pi-adapt workflow: checks twice daily at 13:00 and 00:00 in Asia/Shanghai", () => {
+	const workflow = readFileSync(new URL("../../.github/workflows/pi-adapt.yml", import.meta.url), "utf8");
+	const schedules = [...workflow.matchAll(/- cron: "([^"]+)"/g)].map((match) => match[1]);
+	assert.deepEqual(schedules, ["0 5,16 * * *"]);
+	const beijingTime = new Intl.DateTimeFormat("en-GB", {
+		timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+	});
+	assert.deepEqual([5, 16].map((hour) => beijingTime.format(new Date(Date.UTC(2026, 0, 1, hour)))), ["13:00", "00:00"]);
+});
+
 const SAMPLE_CHANGELOG = [
 	"# Changelog",
 	"",
@@ -146,6 +156,27 @@ test("PR target marker round-trip and findAdaptPr priority", () => {
 	assert.equal(findAdaptPr([unrelated, labeled, branched])?.number, 15);
 	assert.equal(findAdaptPr([unrelated, labeled])?.number, 12);
 	assert.equal(findAdaptPr([unrelated]), undefined);
+});
+
+test("findAdaptPr: uses DeepSeek label, preserves legacy dedup and ignores unrelated provider PRs", () => {
+	assert.equal(ADAPT_LABEL, "deepseek");
+	const marker = formatPrTargetMarker("1.7.0");
+	const legacy = pr(20, marker, "chore/legacy", ["pi-adapt"]);
+	const current = pr(21, marker, "chore/current", [ADAPT_LABEL]);
+	const unrelated = pr(22, "Update DeepSeek integration", "feat/deepseek", [ADAPT_LABEL]);
+	assert.equal(findAdaptPr([legacy, unrelated, current])?.number, 21);
+	assert.equal(findAdaptPr([unrelated, legacy])?.number, 20);
+	assert.equal(findAdaptPr([unrelated]), undefined);
+	assert.equal(findAdaptPr([pr(23, null, ADAPT_BRANCH, [])])?.number, 23);
+	assert.equal(findAdaptPr([legacy], { label: "custom-adapt" }), undefined);
+	assert.equal(decideAdapt({ currentVersion: "1.6.0", latestVersion: "1.7.0", existingPr: findAdaptPr([legacy]) }).shouldRun, false);
+
+	const workflow = readFileSync(new URL("../../.github/workflows/pi-adapt.yml", import.meta.url), "utf8");
+	assert.match(workflow, new RegExp(`gh label create ${ADAPT_LABEL} `));
+	assert.match(workflow, new RegExp(`--add-label ${ADAPT_LABEL}`));
+	assert.match(workflow, new RegExp(`--label ${ADAPT_LABEL}`));
+	assert.match(workflow, /--remove-label pi-adapt/);
+	assert.doesNotMatch(workflow, /--(?:add-)?label pi-adapt/);
 });
 
 test("decideAdapt: handles up-to-date, new version, PR dedup, stale PR update and force", () => {
