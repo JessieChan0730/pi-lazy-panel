@@ -102,13 +102,15 @@ const CHECKS = [
 ];
 
 /**
- * 并行跑六项检查，按固定顺序打印失败详情 + 汇总表，返回是否全部通过。
- * 调用方（pre-push / ci）负责根据返回值设置退出码，并打印各自特有的补救提示。
+ * 并行跑检查，返回结构化结果，不直接打印。
+ * `skip` 可按名称跳过不适用于当前场景的项（如提交前尚无 commit 时跳过 `"commit messages"`）。
  */
-export async function runChecks({ commits = [], files = [] }) {
+export async function executeChecks({ commits = [], files = [], skip = [] } = {}) {
 	const started = Date.now();
+	const skipped = new Set(skip);
+	const active = CHECKS.filter(([name]) => !skipped.has(name));
 	const results = await Promise.all(
-		CHECKS.map(async ([name, check]) => {
+		active.map(async ([name, check]) => {
 			const t0 = Date.now();
 			try {
 				return { name, ...(await check({ commits, files })), ms: Date.now() - t0 };
@@ -117,6 +119,19 @@ export async function runChecks({ commits = [], files = [] }) {
 			}
 		}),
 	);
+	return {
+		ok: results.every((r) => r.ok),
+		results,
+		durationMs: Date.now() - started,
+	};
+}
+
+/**
+ * 并行跑六项检查，按固定顺序打印失败详情 + 汇总表，返回是否全部通过。
+ * 调用方（pre-push / ci）负责根据返回值设置退出码，并打印各自特有的补救提示。
+ */
+export async function runChecks({ commits = [], files = [], skip = [] } = {}) {
+	const { ok, results, durationMs } = await executeChecks({ commits, files, skip });
 
 	for (const r of results.filter((r) => !r.ok)) {
 		console.log(`\n── ${r.name} ${"─".repeat(Math.max(0, 60 - r.name.length))}\n${r.output.trim()}`);
@@ -128,13 +143,13 @@ export async function runChecks({ commits = [], files = [] }) {
 	}
 
 	const failed = results.filter((r) => !r.ok);
-	if (failed.length) {
+	if (!ok) {
 		console.error(`\n✗ ${failed.map((r) => r.name).join(", ")} failed.`);
 		if (failed.some((r) => r.name === "commit messages")) {
 			console.error("  Reword commits with `git commit --amend` (last one) or `git rebase -i` (earlier ones).");
 		}
 		return false;
 	}
-	console.log(`\n✓ all checks passed in ${((Date.now() - started) / 1000).toFixed(1)}s.`);
+	console.log(`\n✓ all checks passed in ${(durationMs / 1000).toFixed(1)}s.`);
 	return true;
 }

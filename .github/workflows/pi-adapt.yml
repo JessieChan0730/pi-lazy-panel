@@ -1,0 +1,206 @@
+name: Pi Auto Adapt
+
+# 定时检测 npm 上 @earendil-works/pi-coding-agent 的新版本：
+#   1. 无新版本或已有未合并 PR 覆盖该版本时直接退出（0 AI 消耗，约 10 秒结束）
+#   2. 有新版本时自动准备分支与增量上下文，调用 Claude Code 或 Codex 分析并适配
+#   3. 统一复用 scripts/checks.mjs 跑门禁，开正式 PR（全过）或 Draft PR（仍有失败项）
+#   4. 合并 PR 后，main 的 package.json 即成为新的已适配版本基线
+#
+# 配置说明见 docs/pi-adapt.md。
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      agent:
+        description: "AI 引擎选择（auto 优先 Claude，其次 Codex）"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - claude
+          - codex
+      target_version:
+        description: "指定目标 pi 版本（例如 1.7.0；留空则自动检查 npm latest）"
+        type: string
+        required: false
+        default: ""
+      force:
+        description: "忽略版本/已有 PR 防重检查，强制执行"
+        type: boolean
+        required: false
+        default: false
+
+# 同一时间只跑一个适配任务，且不取消正在执行中的任务，避免半途中断 AI 改代码
+concurrency:
+  group: pi-adapt
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  adapt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          # 配置了 Fine-grained PAT 时优先使用，推送/建 PR 可自动触发 ci.yml；未配置则回退内置 GITHUB_TOKEN
+          token: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      # Step 1：轻量版本与防重检查（放在 npm install 之前，无更新时几秒内退出）
+      - name: Check for new pi version
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
+          PI_ADAPT_AGENT: ${{ inputs.agent || vars.PI_ADAPT_AGENT || 'auto' }}
+          PI_ADAPT_MODEL: ${{ vars.PI_ADAPT_MODEL || '' }}
+          PI_ADAPT_TARGET_VERSION: ${{ inputs.target_version || '' }}
+          PI_ADAPT_FORCE: ${{ inputs.force && 'true' || 'false' }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: node scripts/pi-adapt.mjs check
+
+      # Step 2：重置 chore/adapt-pi、升级 pi 依赖、提取增量 CHANGELOG、跑基线检查并拼装 Prompt
+      - name: Prepare branch and adaptation context
+        id: prepare
+        if: steps.check.outputs.should_run == 'true'
+        run: node scripts/pi-adapt.mjs prepare
+
+      # 仅按实际选中的引擎安装对应 CLI
+      - name: Install Claude Code CLI
+        if: steps.check.outputs.should_run == 'true' && steps.check.outputs.agent == 'claude'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Install Codex CLI
+        if: steps.check.outputs.should_run == 'true' && steps.check.outputs.agent == 'codex'
+        run: npm install -g @openai/codex
+
+      # Step 3：非交互式运行 AI Coding Agent
+      - name: Run AI coding agent
+        id: agent
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          PI_ADAPT_AGENT: ${{ steps.check.outputs.agent }}
+          PI_ADAPT_MODEL: ${{ vars.PI_ADAPT_MODEL || '' }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_BASE_URL: ${{ secrets.ANTHROPIC_BASE_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.OPENAI_BASE_URL }}
+        run: node scripts/pi-adapt.mjs run-agent
+
+      # Step 4：复用 scripts/checks.mjs 跑全套代码门禁并生成提交消息与 PR 正文
+      - name: Run checks and build PR content
+        id: finalize
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+        run: node scripts/pi-adapt.mjs finalize
+
+      # Step 5：统一提交单个 Conventional Commit、推送分支并创建或更新 PR
+      - name: Commit, push and open/update PR
+        id: pr
+        if: steps.check.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
+          EXISTING_PR: ${{ steps.check.outputs.existing_pr_number }}
+          IS_DRAFT: ${{ steps.finalize.outputs.is_draft }}
+          COMMIT_MSG_FILE: ${{ steps.finalize.outputs.commit_msg_file }}
+          PR_TITLE: ${{ steps.finalize.outputs.pr_title }}
+          PR_BODY_FILE: ${{ steps.finalize.outputs.pr_body_file }}
+          REVIEWER: ${{ vars.PI_ADAPT_REVIEWER || github.repository_owner }}
+          HUSKY: "0"
+        run: |
+          set -euo pipefail
+
+          git add -A
+          if git diff --cached --quiet; then
+            echo "工作区无任何变更（例如对当前已适配版本执行了 force 且无需改代码），跳过提交与开 PR。"
+            echo "pr_url=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -F "$COMMIT_MSG_FILE"
+          git push --force-with-lease origin chore/adapt-pi
+
+          gh label create pi-adapt \
+            --description "Automated pi version adaptation" \
+            --color "1d76db" \
+            --force || true
+
+          if [ -n "$EXISTING_PR" ]; then
+            gh pr edit "$EXISTING_PR" \
+              --title "$PR_TITLE" \
+              --body-file "$PR_BODY_FILE" \
+              --add-label pi-adapt
+            if [ "$IS_DRAFT" = "true" ]; then
+              gh pr ready "$EXISTING_PR" --undo || true
+            else
+              gh pr ready "$EXISTING_PR" || true
+            fi
+            PR_NUMBER="$EXISTING_PR"
+            PR_URL="$(gh pr view "$PR_NUMBER" --json url -q .url)"
+          else
+            CREATE_ARGS=(
+              --base main
+              --head chore/adapt-pi
+              --title "$PR_TITLE"
+              --body-file "$PR_BODY_FILE"
+              --label pi-adapt
+            )
+            if [ "$IS_DRAFT" = "true" ]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            PR_URL="$(gh pr create "${CREATE_ARGS[@]}")"
+            PR_NUMBER="$(gh pr view "$PR_URL" --json number -q .number)"
+          fi
+
+          # Step 6A：GitHub 原生通知（使用个人 PAT 时无法给自己请求 Review，失败时忽略）
+          if [ -n "$REVIEWER" ]; then
+            gh pr edit "$PR_NUMBER" --add-assignee "$REVIEWER" || true
+            gh pr edit "$PR_NUMBER" --add-reviewer "$REVIEWER" || true
+          fi
+
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+          echo "PR ready: $PR_URL"
+
+      # Step 6B（可选）：准备并发送 SMTP 邮件通知（未配置 SMTP Secrets 时自动跳过）
+      - name: Prepare notification email
+        id: email
+        if: steps.check.outputs.should_run == 'true' && steps.finalize.outputs.smtp_configured == 'true' && steps.pr.outputs.pr_url != ''
+        env:
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+        run: node scripts/pi-adapt.mjs email "$PR_URL"
+
+      - name: Send SMTP notification email
+        if: steps.check.outputs.should_run == 'true' && steps.finalize.outputs.smtp_configured == 'true' && steps.pr.outputs.pr_url != ''
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ secrets.SMTP_HOST }}
+          server_port: ${{ secrets.SMTP_PORT || '465' }}
+          secure: ${{ (secrets.SMTP_PORT || '465') == '465' }}
+          username: ${{ secrets.SMTP_USERNAME }}
+          password: ${{ secrets.SMTP_PASSWORD }}
+          subject: ${{ steps.email.outputs.email_subject }}
+          to: ${{ secrets.NOTIFY_EMAIL }}
+          from: ${{ secrets.SMTP_USERNAME }}
+          body: file://${{ steps.email.outputs.email_body_file }}

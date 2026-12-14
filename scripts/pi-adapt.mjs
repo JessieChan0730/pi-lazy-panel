@@ -1,0 +1,599 @@
+#!/usr/bin/env node
+/**
+ * CLI 编排脚本：供 `.github/workflows/pi-adapt.yml` 分步调用，自动检测 pi 新版本、
+ * 准备上下文、调用 AI Coding Agent（Claude Code / Codex）并运行仓库门禁检查。
+ *
+ * 子命令：
+ *   node scripts/pi-adapt.mjs check [--target X.Y.Z] [--force]
+ *   node scripts/pi-adapt.mjs prepare [--no-git]
+ *   node scripts/pi-adapt.mjs run-agent
+ *   node scripts/pi-adapt.mjs finalize
+ *   node scripts/pi-adapt.mjs email <pr-url>
+ *
+ * 状态与临时文件默认落在 `os.tmpdir()/pi-adapt`（可通过 `PI_ADAPT_WORKDIR` 覆盖），
+ * 不污染 git 工作区。检测到 `GITHUB_OUTPUT` 时自动写入步骤输出。
+ */
+
+import { spawn, spawnSync } from "node:child_process";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { executeChecks, git } from "./checks.mjs";
+import {
+	ADAPT_BRANCH,
+	PI_CODING_AGENT_PKG,
+	PI_TUI_PKG,
+	assemblePrompt,
+	buildCommitMessage,
+	buildEmailSummary,
+	buildPrBody,
+	buildPrTitle,
+	classifyChangedFiles,
+	decideAdapt,
+	extractIncrementalChangelog,
+	findAdaptPr,
+	parseVersion,
+	selectAgent,
+} from "./pi-adapt-core.mjs";
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const PACKAGE_JSON_PATH = join(ROOT, "package.json");
+const PROMPT_TEMPLATE_PATH = join(ROOT, ".github", "prompts", "pi-adapt.md");
+const PI_CHANGELOG_PATH = join(ROOT, "node_modules", "@earendil-works", "pi-coding-agent", "CHANGELOG.md");
+const DEFAULT_AGENT_TIMEOUT_MS = 20 * 60 * 1000;
+const require = createRequire(import.meta.url);
+
+/** 临时工作目录（跨平台默认系统 tmpdir，避免在 Windows 上硬编码 /tmp）。 */
+function workdir() {
+	const dir = process.env.PI_ADAPT_WORKDIR?.trim() || join(tmpdir(), "pi-adapt");
+	mkdirSync(dir, { recursive: true });
+	return dir;
+}
+
+function stateFilePath() {
+	return join(workdir(), "state.json");
+}
+
+function loadState() {
+	const file = stateFilePath();
+	if (!existsSync(file)) {
+		throw new Error(`找不到状态文件 ${file}，请先执行前面的步骤（check / prepare）。`);
+	}
+	return JSON.parse(readFileSync(file, "utf8"));
+}
+
+function saveState(state) {
+	writeFileSync(stateFilePath(), `${JSON.stringify(state, null, "\t")}\n`, "utf8");
+}
+
+/** 写入 GitHub Actions 步骤输出（$GITHUB_OUTPUT），多行值自动使用 heredoc 分隔符。 */
+function writeGithubOutputs(outputs) {
+	const target = process.env.GITHUB_OUTPUT;
+	if (!target) return;
+	const lines = [];
+	for (const [key, rawValue] of Object.entries(outputs)) {
+		const value = rawValue == null ? "" : String(rawValue);
+		if (value.includes("\n") || value.includes("\r")) {
+			const delimiter = `PI_ADAPT_EOF_${Date.now()}_${Math.random().toString(16).slice(2)}`;
+			lines.push(`${key}<<${delimiter}\n${value}\n${delimiter}\n`);
+		} else {
+			lines.push(`${key}=${value}\n`);
+		}
+	}
+	appendFileSync(target, lines.join(""), "utf8");
+}
+
+/** 从 GITHUB_REPOSITORY 或 package.json 读取 `owner/repo`。 */
+function repository() {
+	if (process.env.GITHUB_REPOSITORY) return process.env.GITHUB_REPOSITORY;
+	const pkg = JSON.parse(readFileSync(PACKAGE_JSON_PATH, "utf8"));
+	const url = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url;
+	const match = /github\.com[/:]([^/]+\/[^/]+?)(?:\.git)?$/.exec(url ?? "");
+	if (!match) throw new Error("无法识别 GitHub 仓库：请设置 GITHUB_REPOSITORY 或检查 package.json repository。");
+	return match[1];
+}
+
+function readPackageJson() {
+	return JSON.parse(readFileSync(PACKAGE_JSON_PATH, "utf8"));
+}
+
+/** 请求 npm registry 获取指定包及版本（默认 latest）的元数据。 */
+async function fetchNpmVersionMeta(pkgName, version = "latest") {
+	const encoded = encodeURIComponent(pkgName);
+	const url = `https://registry.npmjs.org/${encoded}/${encodeURIComponent(version)}`;
+	const response = await fetch(url, { headers: { Accept: "application/json" } });
+	if (!response.ok) {
+		throw new Error(`请求 npm registry 失败 (${response.status} ${response.statusText})：${url}`);
+	}
+	return response.json();
+}
+
+/**
+ * 优先取 `pi-coding-agent` 依赖声明里的配套 `pi-tui` 精确版本；
+ * 若不是纯 x.y.z，再回退到 npm 上 `pi-tui/latest`。
+ */
+async function resolveTuiVersion(codingAgentMeta) {
+	const declared = codingAgentMeta?.dependencies?.[PI_TUI_PKG];
+	const parsed = parseVersion(declared);
+	if (parsed) return parsed.raw;
+	const tuiMeta = await fetchNpmVersionMeta(PI_TUI_PKG, "latest");
+	const fallback = parseVersion(tuiMeta?.version);
+	if (!fallback) throw new Error(`无法解析 ${PI_TUI_PKG} 的最新版本：${tuiMeta?.version}`);
+	return fallback.raw;
+}
+
+/** 查询当前仓库所有未合并 PR，用于判断是否已有覆盖目标版本的自动适配 PR。 */
+async function fetchOpenPulls(repo, token) {
+	const headers = {
+		Accept: "application/vnd.github+json",
+		"X-GitHub-Api-Version": "2022-11-28",
+	};
+	if (token) headers.Authorization = `Bearer ${token}`;
+	const response = await fetch(`https://api.github.com/repos/${repo}/pulls?state=open&per_page=100`, { headers });
+	if (!response.ok) {
+		throw new Error(`查询 GitHub PR 列表失败 (${response.status} ${response.statusText})：${repo}`);
+	}
+	return response.json();
+}
+
+/** 执行子进程并收集 stdout + stderr（可选流式透传到当前终端）。 */
+function runCommand(command, args, { input, stream = false, timeoutMs = 0, shell = false } = {}) {
+	return new Promise((resolve) => {
+		const child = spawn(command, args, {
+			cwd: ROOT,
+			stdio: ["pipe", "pipe", "pipe"],
+			windowsHide: true,
+			shell,
+		});
+		let output = "";
+		let timedOut = false;
+		let timer;
+		if (timeoutMs > 0) {
+			timer = setTimeout(() => {
+				timedOut = true;
+				child.kill("SIGTERM");
+			}, timeoutMs);
+		}
+
+		child.stdout.on("data", (chunk) => {
+			const text = chunk.toString("utf8");
+			output += text;
+			if (stream) process.stdout.write(text);
+		});
+		child.stderr.on("data", (chunk) => {
+			const text = chunk.toString("utf8");
+			output += text;
+			if (stream) process.stderr.write(text);
+		});
+		child.on("error", (error) => {
+			if (timer) clearTimeout(timer);
+			resolve({ ok: false, code: 1, timedOut, output: `${output}${error.message}\n` });
+		});
+		child.on("close", (code) => {
+			if (timer) clearTimeout(timer);
+			resolve({ ok: code === 0 && !timedOut, code: code ?? 1, timedOut, output });
+		});
+		child.stdin.end(input ?? "");
+	});
+}
+
+function parseBool(value) {
+	if (!value) return false;
+	return ["1", "true", "yes", "on"].includes(String(value).trim().toLowerCase());
+}
+
+/** 解析简单命令行选项：`--flag` 或 `--key value` / `--key=value`。 */
+function parseArgs(argv) {
+	const flags = {};
+	const positional = [];
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (!arg.startsWith("--")) {
+			positional.push(arg);
+			continue;
+		}
+		const eq = arg.indexOf("=");
+		if (eq >= 0) {
+			flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+		} else {
+			const next = argv[i + 1];
+			if (next !== undefined && !next.startsWith("--")) {
+				flags[arg.slice(2)] = next;
+				i++;
+			} else {
+				flags[arg.slice(2)] = true;
+			}
+		}
+	}
+	return { flags, positional };
+}
+
+/** 从 `git status --porcelain=v1 -z -uall` 精确提取工作区所有改动与新增文件路径。 */
+function listWorkingTreeChanges() {
+	const result = spawnSync("git", ["status", "--porcelain=v1", "-z", "-uall"], { cwd: ROOT, encoding: "utf8" });
+	if (result.status !== 0) {
+		throw new Error(`git status 失败：${result.stderr.trim()}`);
+	}
+	const tokens = result.stdout.split("\0").filter(Boolean);
+	const files = [];
+	for (let i = 0; i < tokens.length; i++) {
+		const entry = tokens[i];
+		const status = entry.slice(0, 2);
+		const filePath = entry.slice(3);
+		if (filePath) files.push(filePath);
+		// 重命名 / 复制在 -z 格式下紧跟一条原路径，跳过即可
+		if (status.includes("R") || status.includes("C")) i++;
+	}
+	return files;
+}
+
+/** Step 1: 检查 npm 上是否有 pi 新版本以及是否已有覆盖该版本的未合并 PR。 */
+async function cmdCheck(args) {
+	const { flags } = parseArgs(args);
+	const pkg = readPackageJson();
+	const currentVersion = pkg.devDependencies?.[PI_CODING_AGENT_PKG];
+	const requestedTarget = (typeof flags.target === "string" ? flags.target : process.env.PI_ADAPT_TARGET_VERSION)?.trim();
+	const force = Boolean(flags.force) || parseBool(process.env.PI_ADAPT_FORCE);
+
+	const meta = await fetchNpmVersionMeta(PI_CODING_AGENT_PKG, requestedTarget || "latest");
+	const latestVersion = meta?.version;
+	const tuiVersion = await resolveTuiVersion(meta);
+
+	const repo = repository();
+	const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
+	let existingPr;
+	try {
+		const openPulls = await fetchOpenPulls(repo, token);
+		existingPr = findAdaptPr(openPulls);
+	} catch (error) {
+		// 本地未配 token 且私有/限流时给出明确错误，避免误判防重
+		throw new Error(
+			`无法检查已有 PR（请确认 GH_TOKEN / GITHUB_TOKEN 可用）：${error instanceof Error ? error.message : String(error)}`,
+			{ cause: error },
+		);
+	}
+
+	const decision = decideAdapt({ currentVersion, latestVersion, existingPr, force });
+	console.log(`[pi-adapt:check] ${decision.message}`);
+
+	let agent = "";
+	if (decision.shouldRun) {
+		const selection = selectAgent({ preference: process.env.PI_ADAPT_AGENT, env: process.env });
+		if (!selection.ok) {
+			if (flags["dry-run"]) {
+				console.log(`[pi-adapt:check] dry-run 模式跳过 AI 凭据校验（${selection.error}）`);
+			} else {
+				throw new Error(selection.error);
+			}
+		} else {
+			agent = selection.agent;
+			console.log(`[pi-adapt:check] 将使用 AI 引擎：${agent}`);
+		}
+	}
+
+	const state = {
+		repo,
+		shouldRun: decision.shouldRun,
+		reason: decision.reason,
+		currentVersion: decision.currentVersion ?? currentVersion ?? "",
+		targetVersion: decision.targetVersion ?? latestVersion ?? "",
+		tuiVersion,
+		existingPrNumber: decision.existingPrNumber ?? null,
+		existingPrTarget: decision.existingPrTarget ?? null,
+		agent,
+		model: process.env.PI_ADAPT_MODEL?.trim() || "",
+	};
+	saveState(state);
+
+	writeGithubOutputs({
+		should_run: decision.shouldRun ? "true" : "false",
+		reason: decision.reason,
+		current_version: state.currentVersion,
+		target_version: state.targetVersion,
+		tui_version: state.tuiVersion,
+		existing_pr_number: state.existingPrNumber ?? "",
+		agent,
+	});
+}
+
+/** Step 2: 切换/重置适配分支、升级 pi 依赖、提取增量 CHANGELOG、跑基线检查并生成 Prompt。 */
+async function cmdPrepare(args) {
+	const { flags } = parseArgs(args);
+	const state = loadState();
+	if (!state.targetVersion || !state.tuiVersion) {
+		throw new Error("状态文件缺少 targetVersion / tuiVersion，请先执行 check。");
+	}
+
+	if (!flags["no-git"]) {
+		console.log(`[pi-adapt:prepare] 基于当前 HEAD 重置分支 ${ADAPT_BRANCH}`);
+		git(["checkout", "-B", ADAPT_BRANCH]);
+	}
+
+	// 更新 package.json 中的 pi 依赖版本，保持 tab 缩进与末尾换行
+	const pkg = readPackageJson();
+	pkg.devDependencies = pkg.devDependencies ?? {};
+	pkg.devDependencies[PI_CODING_AGENT_PKG] = state.targetVersion;
+	pkg.devDependencies[PI_TUI_PKG] = state.tuiVersion;
+	writeFileSync(PACKAGE_JSON_PATH, `${JSON.stringify(pkg, null, "\t")}\n`, "utf8");
+	console.log(`[pi-adapt:prepare] 已更新 package.json：${PI_CODING_AGENT_PKG}@${state.targetVersion}, ${PI_TUI_PKG}@${state.tuiVersion}`);
+
+	// 安装新版本并刷新 package-lock.json
+	console.log("[pi-adapt:prepare] 正在执行 npm install...");
+	const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+	const installRes = await runCommand(npmCmd, ["install"], {
+		stream: true,
+		shell: process.platform === "win32",
+	});
+	if (!installRes.ok) {
+		throw new Error(`npm install 失败（退出码 ${installRes.code}）`);
+	}
+
+	// 提取 (currentVersion, targetVersion] 增量 CHANGELOG
+	const rawChangelog = existsSync(PI_CHANGELOG_PATH) ? readFileSync(PI_CHANGELOG_PATH, "utf8") : "";
+	const incremental = extractIncrementalChangelog(rawChangelog, state.currentVersion, state.targetVersion);
+	console.log(`[pi-adapt:prepare] 提取到 ${incremental.entries.length} 个增量 CHANGELOG 版本段。`);
+
+	// 跑基线 tsc 与单元测试（失败属于预期信号，直接收集给 AI）
+	console.log("[pi-adapt:prepare] 运行基线 tsc --noEmit...");
+	const baselineCheck = await runCommand(process.execPath, [require.resolve("typescript/bin/tsc"), "--noEmit"]);
+	console.log(`[pi-adapt:prepare] 基线 typecheck: ${baselineCheck.ok ? "通过" : "存在报错"}`);
+
+	console.log("[pi-adapt:prepare] 运行基线 npm test...");
+	const baselineTest = await runCommand(process.execPath, ["--import", "tsx", "--test", "--test-reporter=dot", "test/**/*.test.ts"]);
+	console.log(`[pi-adapt:prepare] 基线 test: ${baselineTest.ok ? "通过" : "存在报错"}`);
+
+	// 拼装 Prompt 并写入临时目录（不污染 git 工作区）
+	if (!existsSync(PROMPT_TEMPLATE_PATH)) {
+		throw new Error(`找不到 Prompt 模板文件：${PROMPT_TEMPLATE_PATH}`);
+	}
+	const template = readFileSync(PROMPT_TEMPLATE_PATH, "utf8");
+	const promptPath = join(workdir(), "prompt.md");
+	const reportPath = join(workdir(), "report.md");
+	if (existsSync(reportPath)) rmSync(reportPath, { force: true });
+
+	const prompt = assemblePrompt({
+		template,
+		fromVersion: state.currentVersion,
+		toVersion: state.targetVersion,
+		tuiVersion: state.tuiVersion,
+		incrementalChangelog: incremental.markdown,
+		baselineCheck,
+		baselineTest,
+		reportPath,
+	});
+	writeFileSync(promptPath, prompt, "utf8");
+
+	saveState({
+		...state,
+		promptPath,
+		reportPath,
+		incrementalVersions: incremental.entries.map((entry) => entry.version),
+		baselineCheckOk: baselineCheck.ok,
+		baselineTestOk: baselineTest.ok,
+	});
+	console.log(`[pi-adapt:prepare] 已生成临时 Prompt：${promptPath}`);
+}
+
+/** Step 3: 非交互式调用所选 AI Coding Agent（Claude Code 或 Codex）。 */
+async function cmdRunAgent() {
+	const state = loadState();
+	if (!state.promptPath || !existsSync(state.promptPath)) {
+		throw new Error("找不到临时 Prompt 文件，请先执行 prepare。");
+	}
+	const selection = selectAgent({
+		preference: process.env.PI_ADAPT_AGENT || state.agent || "auto",
+		env: process.env,
+	});
+	if (!selection.ok) {
+		throw new Error(selection.error);
+	}
+
+	const agent = selection.agent;
+	const model = process.env.PI_ADAPT_MODEL?.trim() || state.model || "";
+	const prompt = readFileSync(state.promptPath, "utf8");
+	const timeoutMs = Number(process.env.PI_ADAPT_AGENT_TIMEOUT_MS) || DEFAULT_AGENT_TIMEOUT_MS;
+
+	const isWin = process.platform === "win32";
+	let command;
+	let args;
+	if (agent === "claude") {
+		command = isWin ? "claude.cmd" : "claude";
+		args = ["-p", "--dangerously-skip-permissions", "--output-format", "text"];
+		if (model) args.push("--model", model);
+	} else {
+		command = isWin ? "codex.cmd" : "codex";
+		args = ["exec", "--full-auto"];
+		if (model) args.push("--model", model);
+		args.push("-");
+	}
+
+	console.log(`[pi-adapt:run-agent] 启动 ${agent}${model ? ` (model: ${model})` : ""}，超时 ${(timeoutMs / 60000).toFixed(0)} 分钟...`);
+	const result = await runCommand(command, args, {
+		input: prompt,
+		stream: true,
+		timeoutMs,
+		shell: isWin,
+	});
+
+	saveState({ ...state, agent, model, agentExitCode: result.code });
+	writeGithubOutputs({ agent, model });
+
+	if (result.timedOut) {
+		throw new Error(`AI Agent (${agent}) 执行超时（超过 ${timeoutMs}ms）。`);
+	}
+	if (!result.ok) {
+		throw new Error(`AI Agent (${agent}) 异常退出（退出码 ${result.code}）。`);
+	}
+	console.log(`[pi-adapt:run-agent] ${agent} 执行完成。`);
+}
+
+/** Step 4: 复用 scripts/checks.mjs 跑全套门禁，产出 Commit 消息、PR 标题与正文。 */
+async function cmdFinalize() {
+	const state = loadState();
+
+	// 兜底防线：确认 AI 没有回退 package.json 里的目标版本号
+	const pkg = readPackageJson();
+	const actualVersion = pkg.devDependencies?.[PI_CODING_AGENT_PKG];
+	if (actualVersion !== state.targetVersion) {
+		throw new Error(
+			`package.json 中的 ${PI_CODING_AGENT_PKG} 版本变为 "${actualVersion}"，与目标版本 "${state.targetVersion}" 不一致，拒绝提交。`,
+		);
+	}
+
+	const rawChanged = listWorkingTreeChanges();
+	const classified = classifyChangedFiles(rawChanged);
+	console.log(
+		`[pi-adapt:finalize] 检测到 ${classified.allFiles.length} 个改动文件` +
+		`（源码/文档改动：${classified.hasSourceChanges ? "是" : "仅版本基线"}）。`,
+	);
+
+	// 复用 checks.mjs 的五项代码门禁（提交消息由本脚本按 Conventional Commits 统一生成）
+	const { ok: checksPassed, results, durationMs } = await executeChecks({
+		commits: [],
+		files: classified.codeFiles,
+		skip: ["commit messages"],
+	});
+
+	for (const r of results.filter((item) => !item.ok)) {
+		console.log(`\n── ${r.name} ${"─".repeat(Math.max(0, 60 - r.name.length))}\n${r.output.trim()}`);
+	}
+	console.log("");
+	for (const r of results) {
+		const note = r.note ? `  (${r.note})` : "";
+		console.log(`  ${r.ok ? "✓" : "✗"} ${r.name.padEnd(16)} ${(r.ms / 1000).toFixed(1).padStart(5)}s${note}`);
+	}
+	console.log(
+		`\n${checksPassed ? "✓" : "✗"} checks ${checksPassed ? "passed" : "failed"} in ${(durationMs / 1000).toFixed(1)}s.`,
+	);
+
+	const reportMarkdown = state.reportPath && existsSync(state.reportPath)
+		? readFileSync(state.reportPath, "utf8")
+		: "";
+	const runUrl = process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+		? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+		: "";
+
+	const commitMessage = buildCommitMessage({
+		fromVersion: state.currentVersion,
+		toVersion: state.targetVersion,
+		hasSourceChanges: classified.hasSourceChanges,
+		checksPassed,
+	});
+	const prTitle = buildPrTitle({
+		toVersion: state.targetVersion,
+		hasSourceChanges: classified.hasSourceChanges,
+		checksPassed,
+	});
+	const prBody = buildPrBody({
+		fromVersion: state.currentVersion,
+		toVersion: state.targetVersion,
+		tuiVersion: state.tuiVersion,
+		agent: state.agent || "unknown",
+		model: state.model || undefined,
+		hasSourceChanges: classified.hasSourceChanges,
+		changedFiles: classified.allFiles,
+		checks: results,
+		reportMarkdown,
+		runUrl: runUrl || undefined,
+	});
+
+	const commitMsgFile = join(workdir(), "commit-msg.txt");
+	const prTitleFile = join(workdir(), "pr-title.txt");
+	const prBodyFile = join(workdir(), "pr-body.md");
+	writeFileSync(commitMsgFile, commitMessage, "utf8");
+	writeFileSync(prTitleFile, `${prTitle}\n`, "utf8");
+	writeFileSync(prBodyFile, prBody, "utf8");
+
+	const smtpConfigured = Boolean(
+		process.env.SMTP_HOST?.trim() &&
+		process.env.SMTP_USERNAME?.trim() &&
+		process.env.SMTP_PASSWORD?.trim() &&
+		process.env.NOTIFY_EMAIL?.trim(),
+	);
+
+	saveState({
+		...state,
+		checksPassed,
+		isDraft: !checksPassed,
+		hasSourceChanges: classified.hasSourceChanges,
+		changedFiles: classified.allFiles,
+		commitMsgFile,
+		prTitleFile,
+		prBodyFile,
+	});
+
+	writeGithubOutputs({
+		checks_passed: checksPassed ? "true" : "false",
+		is_draft: checksPassed ? "false" : "true",
+		has_source_changes: classified.hasSourceChanges ? "true" : "false",
+		changed_count: String(classified.allFiles.length),
+		commit_msg_file: commitMsgFile,
+		pr_title_file: prTitleFile,
+		pr_body_file: prBodyFile,
+		pr_title: prTitle,
+		smtp_configured: smtpConfigured ? "true" : "false",
+	});
+}
+
+/** Step 6 辅助：在 PR 创建/更新拿到链接后，生成可选 SMTP 邮件的主题与正文文件。 */
+async function cmdEmail(args) {
+	const { positional } = parseArgs(args);
+	const prUrl = positional[0] || process.env.PR_URL || "";
+	if (!prUrl) throw new Error("缺少 PR 链接参数：用法 `node scripts/pi-adapt.mjs email <pr-url>`");
+
+	const state = loadState();
+	const reportMarkdown = state.reportPath && existsSync(state.reportPath)
+		? readFileSync(state.reportPath, "utf8")
+		: "";
+
+	const { subject, body } = buildEmailSummary({
+		fromVersion: state.currentVersion,
+		toVersion: state.targetVersion,
+		prUrl,
+		isDraft: Boolean(state.isDraft),
+		hasSourceChanges: Boolean(state.hasSourceChanges),
+		checksPassed: Boolean(state.checksPassed),
+		reportMarkdown,
+	});
+
+	const emailBodyFile = join(workdir(), "email-body.md");
+	writeFileSync(emailBodyFile, body, "utf8");
+
+	writeGithubOutputs({
+		email_subject: subject,
+		email_body_file: emailBodyFile,
+	});
+	console.log(`[pi-adapt:email] 已生成邮件摘要：${emailBodyFile}`);
+}
+
+async function main() {
+	const [command, ...rest] = process.argv.slice(2);
+	switch (command) {
+		case "check":
+			await cmdCheck(rest);
+			return;
+		case "prepare":
+			await cmdPrepare(rest);
+			return;
+		case "run-agent":
+			await cmdRunAgent(rest);
+			return;
+		case "finalize":
+			await cmdFinalize(rest);
+			return;
+		case "email":
+			await cmdEmail(rest);
+			return;
+		default:
+			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | email`);
+	}
+}
+
+try {
+	await main();
+} catch (error) {
+	console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+	process.exitCode = 1;
+}
