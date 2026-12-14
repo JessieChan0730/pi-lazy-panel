@@ -6,6 +6,7 @@ import {
 	ADAPT_LABEL,
 	assemblePrompt,
 	buildAgentArgs,
+	buildAgentEnv,
 	buildCommitMessage,
 	buildEmailSummary,
 	buildPrBody,
@@ -21,6 +22,21 @@ import {
 	selectAgent,
 	truncateText,
 } from "../../scripts/pi-adapt-core.mjs";
+
+test("buildAgentEnv: maps existing OpenAI key to Codex without mutating parent environment", () => {
+	const env = { OPENAI_API_KEY: " test-key ", OPENAI_BASE_URL: "https://example.test/v1", PATH: "test-path" };
+	assert.deepEqual(buildAgentEnv("codex", env), { ...env, CODEX_API_KEY: "test-key" });
+	assert.deepEqual(env, { OPENAI_API_KEY: " test-key ", OPENAI_BASE_URL: "https://example.test/v1", PATH: "test-path" });
+	assert.deepEqual(buildAgentEnv("claude", env), env);
+	assert.deepEqual(buildAgentEnv("codex"), {});
+});
+
+test("buildAgentEnv: prefers native Codex key and falls back when it is blank", () => {
+	assert.equal(buildAgentEnv("codex", { CODEX_API_KEY: "native", OPENAI_API_KEY: "fallback" }).CODEX_API_KEY, "native");
+	assert.equal(buildAgentEnv("codex", { CODEX_API_KEY: "  ", OPENAI_API_KEY: "fallback" }).CODEX_API_KEY, "fallback");
+	assert.deepEqual(selectAgent({ preference: "codex", env: { CODEX_API_KEY: "native" } }), { ok: true, agent: "codex" });
+	assert.equal(selectAgent({ preference: "codex", env: { CODEX_API_KEY: " " } }).ok, false);
+});
 
 test("buildAgentArgs: Codex uses explicit workspace sandbox and reads prompt from stdin", () => {
 	const expected = ["exec", "--sandbox", "workspace-write", "-c", 'approval_policy="never"'];

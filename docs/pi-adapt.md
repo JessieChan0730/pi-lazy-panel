@@ -34,7 +34,7 @@
 | `ANTHROPIC_API_KEY` | Claude | Anthropic 官方 API Key，或兼容中转站的 Key |
 | `CLAUDE_CODE_OAUTH_TOKEN` | Claude | 使用 Claude 订阅账号时，本地执行 `claude setup-token` 生成的 OAuth Token |
 | `ANTHROPIC_BASE_URL` | Claude | 可选，使用自定义端点 / API 中转时填写 |
-| `OPENAI_API_KEY` | Codex | OpenAI 官方 API Key，或兼容中转站的 Key |
+| `OPENAI_API_KEY` | Codex | OpenAI 官方 API Key，或兼容中转站的 Key；脚本在启动 Codex 时映射为新版 CLI 要求的 `CODEX_API_KEY`，无需额外登录 |
 | `OPENAI_BASE_URL` | Codex | 可选，使用自定义 OpenAI 兼容端点时填写 |
 
 ### 2. 引擎与通知变量（`Variables` 页签，均可留空走默认值）
@@ -100,4 +100,5 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 - **pi 连续发布多个小版本**：已有未合并的 `chore/adapt-pi` PR 但新版本高于其目标版本时，下次定时任务会基于最新 `main` 重置 `chore/adapt-pi`、提取完整区间的增量 CHANGELOG 并直接更新原 PR，不会刷屏开多个 PR。
 - **AI 凭据失效或 CLI 崩溃**：`run-agent` 步骤直接失败报错，不会提交残缺改动。
 - **Codex 报 `unexpected argument '--full-auto'`**：新版 CLI 已移除该参数。脚本使用 `codex exec --sandbox workspace-write -c 'approval_policy="never"' -`，保留工作区写入沙箱并禁止交互式审批，不使用绕过沙箱的危险参数。
+- **Codex 报 `Not logged in`**：新版 CLI 直接读取 `CODEX_API_KEY`，只传 `OPENAI_API_KEY` 不足以完成认证。脚本会自动映射现有 Secret，不打印或落盘凭据；本地若同时设置两者，优先使用 `CODEX_API_KEY`。
 - **第三方 OpenAI 兼容端点**：Codex 使用 Responses API；仅支持 Chat Completions 的端点不能直接兼容。`OPENAI_BASE_URL` 和自定义模型名配置正确也不保证兼容，需要服务端支持相应协议。
