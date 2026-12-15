@@ -182,7 +182,7 @@ export function collectDiagnostics({ workdir, outputDir, cwd, env = process.env 
 			includedFiles.push("changes.patch");
 		} else notes.push("跳过 changes.patch：超过 10 MiB。");
 	} catch (error) { notes.push(`无法收集 diff：${error.message}`); }
-	const metadata = Object.fromEntries(["currentVersion", "targetVersion", "tuiVersion", "agent", "model", "shouldRun", "reason", "agentExitCode", "agentTimedOut", "agentSignal", "checksPassed", "isDraft", "baselineCheckOk", "baselineTestOk"].filter((key) => ["string", "boolean", "number"].includes(typeof state[key])).map((key) => [key, state[key]]));
+	const metadata = Object.fromEntries(["currentVersion", "targetVersion", "tuiVersion", "agent", "model", "shouldRun", "reason", "protectionReason", "agentExitCode", "agentTimedOut", "agentSignal", "checksPassed", "isDraft", "baselineCheckOk", "baselineTestOk"].filter((key) => ["string", "boolean", "number"].includes(typeof state[key])).map((key) => [key, state[key]]));
 	const failedStages = [...new Set([
 		...Object.entries(stages).filter(([, value]) => value.outcome === "failure").map(([name]) => name),
 		...Object.entries(outcomes).filter(([, value]) => ["failure", "cancelled"].includes(value.outcome)).map(([name]) => name),
@@ -195,6 +195,7 @@ export function collectDiagnostics({ workdir, outputDir, cwd, env = process.env 
 		"## Pi Auto Adapt 诊断", "",
 		`- 版本：${state.currentVersion || "未知"} → ${state.targetVersion || "未知"}`,
 		`- AI：${state.agent || "未启动"} / ${state.model || "未确定"}`,
+		...(state.protectionReason ? [`- 分支保护：${state.reason || "protected"}（${state.protectionReason}）`] : []),
 		`- 失败阶段：${failedStages.join(", ") || "无已记录失败"}`,
 		`- AI 超时：${state.agentTimedOut === true ? "是" : "否 / 未运行"}`,
 		...(env.PI_ADAPT_PR_URL ? [`- PR：${env.PI_ADAPT_PR_URL}`] : []),

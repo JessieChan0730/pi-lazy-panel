@@ -16,8 +16,10 @@ import {
 	compareVersions,
 	decideAdapt,
 	extractIncrementalChangelog,
+	extractPrCommitSha,
 	extractPrTargetVersion,
 	findAdaptPr,
+	formatPrCommitMarker,
 	formatPrTargetMarker,
 	parseVersion,
 	resolveAdaptModel,
@@ -180,6 +182,7 @@ test("findAdaptPr: uses DeepSeek label, preserves legacy dedup and ignores unrel
 });
 
 test("decideAdapt: handles up-to-date, new version, PR dedup, stale PR update and force", () => {
+	const autoSha = "a".repeat(40);
 	const upToDate = decideAdapt({ currentVersion: "1.6.0", latestVersion: "1.6.0" });
 	assert.equal(upToDate.shouldRun, false);
 	assert.equal(upToDate.reason, "up-to-date");
@@ -200,20 +203,24 @@ test("decideAdapt: handles up-to-date, new version, PR dedup, stale PR update an
 	const stale = decideAdapt({
 		currentVersion: "1.6.0",
 		latestVersion: "1.7.1",
-		existingPr: pr(50, formatPrTargetMarker("1.7.0")),
+		existingPr: pr(50, `${formatPrTargetMarker("1.7.0")}\n${formatPrCommitMarker(autoSha)}`),
+		remoteBranchSha: autoSha,
 	});
 	assert.equal(stale.shouldRun, true);
 	assert.equal(stale.reason, "update-pr");
 	assert.equal(stale.existingPrNumber, 50);
+	assert.equal(stale.expectedRemoteSha, autoSha);
 
 	const forced = decideAdapt({
 		currentVersion: "1.6.0",
 		latestVersion: "1.6.0",
-		existingPr: pr(50, formatPrTargetMarker("1.6.0")),
+		existingPr: pr(50, `${formatPrTargetMarker("1.6.0")}\n${formatPrCommitMarker(autoSha)}`),
+		remoteBranchSha: autoSha,
 		force: true,
 	});
 	assert.equal(forced.shouldRun, true);
 	assert.equal(forced.reason, "forced");
+	assert.equal(forced.expectedRemoteSha, autoSha);
 
 	const invalid = decideAdapt({ currentVersion: "1.6.0", latestVersion: "1.7.0-beta.1" });
 	assert.equal(invalid.shouldRun, false);
@@ -302,9 +309,11 @@ test("buildPrBody & buildEmailSummary: embeds target marker, report, and collaps
 		checks,
 		reportMarkdown: "## 结论\n\n存在 1 处类型错误需人工确认。",
 		runUrl: "https://github.com/JessieChan0730/pi-lazy-panel/actions/runs/123",
+		publishedSha: "0123456789abcdef0123456789abcdef01234567",
 	});
 
 	assert.equal(extractPrTargetVersion(body), "1.7.0");
+	assert.equal(extractPrCommitSha(body), "0123456789abcdef0123456789abcdef01234567");
 	assert.match(body, /Draft PR/);
 	assert.match(body, /查看失败日志：typecheck/);
 	assert.match(body, /error TS2345/);

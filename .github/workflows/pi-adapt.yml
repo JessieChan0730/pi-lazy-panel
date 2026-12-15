@@ -19,7 +19,7 @@ on:
         required: false
         default: ""
       force:
-        description: "忽略版本/已有 PR 防重检查，强制执行"
+        description: "忽略版本/已有 PR 防重检查，强制执行（不绕过人工修改保护）"
         type: boolean
         required: false
         default: false
@@ -95,13 +95,14 @@ jobs:
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
         run: node scripts/pi-adapt.mjs finalize
 
-      # Step 5：统一提交单个 Conventional Commit、推送分支并创建或更新 PR
+      # Step 5：统一提交单个 Conventional Commit、带远端 SHA lease 推送分支并创建或更新 PR
       - name: Commit, push and open/update PR
         id: pr
         if: steps.check.outputs.should_run == 'true'
         env:
           GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
           EXISTING_PR: ${{ steps.check.outputs.existing_pr_number }}
+          EXPECTED_REMOTE_SHA: ${{ steps.check.outputs.expected_remote_sha }}
           IS_DRAFT: ${{ steps.finalize.outputs.is_draft }}
           COMMIT_MSG_FILE: ${{ steps.finalize.outputs.commit_msg_file }}
           PR_TITLE: ${{ steps.finalize.outputs.pr_title }}
@@ -121,11 +122,41 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -F "$COMMIT_MSG_FILE"
-          git push --force-with-lease origin chore/adapt-pi
+          COMMIT_SHA="$(git rev-parse HEAD)"
+
+          if [ -n "$EXPECTED_REMOTE_SHA" ] && ! [[ "$EXPECTED_REMOTE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::无效的远端 SHA lease：$EXPECTED_REMOTE_SHA"
+            exit 1
+          fi
+
+          PR_LABELS=""
+          if [ -n "$EXISTING_PR" ]; then
+            if [ -z "$EXPECTED_REMOTE_SHA" ]; then
+              echo "::error::更新已有 PR #$EXISTING_PR 缺少远端 SHA lease，已中止推送以保护人工修改。"
+              exit 1
+            fi
+            # 推送前二次确认未在 AI 运行期间添加 manual-in-progress 标签（拉取失败按 fail-closed 中止）。
+            PR_LABELS="$(gh pr view "$EXISTING_PR" --json labels -q '.labels[].name')"
+            if printf '%s\n' "$PR_LABELS" | grep -Fixq manual-in-progress; then
+              echo "::error::PR #$EXISTING_PR 带有 manual-in-progress 标签，已中止推送以保护人工修改。"
+              exit 1
+            fi
+          fi
+
+          # 显式指定本次 check 阶段校验过的远端 SHA 作为 lease，防止 AI 运行期间新增人工提交后被覆盖。
+          git push --force-with-lease="refs/heads/chore/adapt-pi:${EXPECTED_REMOTE_SHA}" origin chore/adapt-pi
+
+          # 仅在推送成功后将本次自动发布的 commit SHA 写入 PR 正文隐藏标记，供下次比对。
+          node scripts/pi-adapt.mjs stamp-pr-body "$COMMIT_SHA"
 
           gh label create deepseek \
             --description "AI adaptation powered by DeepSeek" \
             --color "1d76db" \
+            --force || true
+
+          gh label create manual-in-progress \
+            --description "Pause automated pi adaptation updates for this PR" \
+            --color "d93f0b" \
             --force || true
 
           if [ -n "$EXISTING_PR" ]; then
@@ -134,7 +165,7 @@ jobs:
               --body-file "$PR_BODY_FILE" \
               --add-label deepseek
             # 更新旧 PR 时迁移标签；不删除仓库里的旧标签或其他 PR 的标签。
-            if gh pr view "$EXISTING_PR" --json labels -q '.labels[].name' | grep -Fxq pi-adapt; then
+            if printf '%s\n' "$PR_LABELS" | grep -Fxq pi-adapt; then
               gh pr edit "$EXISTING_PR" --remove-label pi-adapt
             fi
             if [ "$IS_DRAFT" = "true" ]; then

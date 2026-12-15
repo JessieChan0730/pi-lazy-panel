@@ -8,6 +8,7 @@
  *   node scripts/pi-adapt.mjs prepare [--no-git]
  *   node scripts/pi-adapt.mjs run-agent
  *   node scripts/pi-adapt.mjs finalize
+ *   node scripts/pi-adapt.mjs stamp-pr-body <commit-sha>
  *   node scripts/pi-adapt.mjs email <pr-url>
  *   node scripts/pi-adapt.mjs publish-features
  *   node scripts/pi-adapt.mjs diagnostics
@@ -34,12 +35,17 @@ import {
 	buildPrBody,
 	buildPrTitle,
 	classifyChangedFiles,
+	compareVersions,
 	decideAdapt,
 	extractIncrementalChangelog,
+	extractPrTargetVersion,
 	findAdaptPr,
+	normalizeCommitSha,
 	parseVersion,
+	postProtectedPrNotice,
 	resolveAdaptModel,
 	selectAgent,
+	stampPrBodyWithCommit,
 } from "./pi-adapt-core.mjs";
 import { githubClient, listFeatureIssues, parseFeatureProposals, publishFeatureIssues } from "./pi-adapt-features.mjs";
 import { collectDiagnostics, recordDiagnosticStage, runDiagnosticCommand } from "./pi-adapt-diagnostics.mjs";
@@ -144,6 +150,49 @@ async function fetchOpenPulls(repo, token) {
 	return response.json();
 }
 
+/** 轻量 GitHub REST 请求器，供 PR 保护提示评论读写使用。 */
+function createGithubRequest(repo, token) {
+	if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !token?.trim()) {
+		throw new Error("读写 PR 保护提示评论需要有效仓库与 GH_TOKEN / GITHUB_TOKEN。");
+	}
+	return async function request(path, method = "GET", body) {
+		const response = await fetch(`https://api.github.com/repos/${repo}/${path}`, {
+			method,
+			headers: {
+				Accept: "application/vnd.github+json",
+				Authorization: `Bearer ${token}`,
+				"X-GitHub-Api-Version": "2022-11-28",
+				"Content-Type": "application/json",
+			},
+			...(body ? { body: JSON.stringify(body) } : {}),
+		});
+		if (!response.ok) {
+			throw new Error(`GitHub API ${method} ${path} 失败 (${response.status})：${await response.text()}`);
+		}
+		return response.json();
+	};
+}
+
+/** 读取远端适配分支当前 SHA；远端尚无该分支返回 null，查询失败则抛错（fail-closed）。 */
+function fetchRemoteBranchSha(branch = ADAPT_BRANCH) {
+	const lines = runGit(["ls-remote", "--heads", "origin", `refs/heads/${branch}`]);
+	if (lines.length === 0) return null;
+	const firstToken = lines[0].trim().split(/\s+/)[0];
+	const sha = normalizeCommitSha(firstToken);
+	if (!sha) {
+		throw new Error(`无法解析远端分支 ${branch} 的 SHA：${lines[0]}`);
+	}
+	return sha;
+}
+
+/** 构造当前 GitHub Actions 运行日志链接（本地运行时返回 undefined）。 */
+function currentWorkflowRunUrl() {
+	if (process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID) {
+		return `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+	}
+	return undefined;
+}
+
 /** 临时日志持续落盘，附件阶段才生成脱敏副本；原始日志不进入工作区或 Artifact。 */
 function runCommand(command, args, options = {}) {
 	return runDiagnosticCommand(command, args, { ...options, cwd: ROOT });
@@ -234,7 +283,21 @@ async function cmdCheck(args) {
 		);
 	}
 
-	const decision = decideAdapt({ currentVersion, latestVersion, existingPr, force });
+	const parsedCurrent = parseVersion(currentVersion);
+	const parsedLatest = parseVersion(latestVersion);
+	const parsedPrTarget = parseVersion(extractPrTargetVersion(existingPr?.body));
+	const skipBeforeRemoteCheck =
+		!parsedCurrent ||
+		!parsedLatest ||
+		(!force && (
+			compareVersions(parsedLatest, parsedCurrent) <= 0 ||
+			Boolean(existingPr && parsedPrTarget && compareVersions(parsedPrTarget, parsedLatest) >= 0)
+		));
+
+	// 仅在需要继续适配或校验已有 PR 保护状态时查询远端分支 SHA，无更新时保持零额外开销。
+	const remoteBranchSha = skipBeforeRemoteCheck ? null : fetchRemoteBranchSha(ADAPT_BRANCH);
+
+	const decision = decideAdapt({ currentVersion, latestVersion, existingPr, remoteBranchSha, force });
 	console.log(`[pi-adapt:check] ${decision.message}`);
 
 	let agent = "";
@@ -259,23 +322,51 @@ async function cmdCheck(args) {
 		repo,
 		shouldRun: decision.shouldRun,
 		reason: decision.reason,
+		protectionReason: decision.protectionReason ?? null,
 		currentVersion: decision.currentVersion ?? currentVersion ?? "",
 		targetVersion: decision.targetVersion ?? latestVersion ?? "",
 		tuiVersion,
 		existingPrNumber: decision.existingPrNumber ?? null,
 		existingPrTarget: decision.existingPrTarget ?? null,
+		lastPublishedSha: decision.lastPublishedSha ?? null,
+		remoteBranchSha: decision.remoteBranchSha ?? null,
+		expectedRemoteSha: decision.expectedRemoteSha ?? "",
 		agent,
 		model,
 	};
 	saveState(state);
 
+	if (decision.shouldNotifyPr && decision.existingPrNumber) {
+		if (flags["dry-run"]) {
+			console.log(`[pi-adapt:check] dry-run 模式跳过在 PR #${decision.existingPrNumber} 上发布保护提示评论。`);
+		} else {
+			const notice = await postProtectedPrNotice({
+				prNumber: decision.existingPrNumber,
+				targetVersion: state.targetVersion,
+				currentVersion: state.currentVersion,
+				protectionReason: decision.protectionReason,
+				publishedSha: decision.lastPublishedSha,
+				remoteBranchSha: decision.remoteBranchSha,
+				runUrl: currentWorkflowRunUrl(),
+				request: createGithubRequest(repo, token),
+			});
+			if (notice.posted) {
+				console.log(`[pi-adapt:check] 已在 PR #${decision.existingPrNumber} 留下人工修改保护提示（目标版本 ${state.targetVersion}）。`);
+			} else {
+				console.log(`[pi-adapt:check] PR #${decision.existingPrNumber} 已有目标版本 ${state.targetVersion} 的保护提示，跳过重复评论。`);
+			}
+		}
+	}
+
 	writeGithubOutputs({
 		should_run: decision.shouldRun ? "true" : "false",
 		reason: decision.reason,
+		protection_reason: decision.protectionReason ?? "",
 		current_version: state.currentVersion,
 		target_version: state.targetVersion,
 		tui_version: state.tuiVersion,
 		existing_pr_number: state.existingPrNumber ?? "",
+		expected_remote_sha: state.expectedRemoteSha,
 		agent,
 	});
 }
@@ -284,6 +375,9 @@ async function cmdCheck(args) {
 async function cmdPrepare(args) {
 	const { flags } = parseArgs(args);
 	const state = loadState();
+	if (state.shouldRun === false) {
+		throw new Error(`check 阶段已阻止执行（${state.reason ?? "unknown"}），拒绝重置分支 ${ADAPT_BRANCH}。`);
+	}
 	if (!state.targetVersion || !state.tuiVersion) {
 		throw new Error("状态文件缺少 targetVersion / tuiVersion，请先执行 check。");
 	}
@@ -542,6 +636,25 @@ async function cmdFinalize() {
 	});
 }
 
+/** Step 5 辅助：在 git push 成功后将本次自动发布的 commit SHA 写入 PR 正文标记。 */
+function cmdStampPrBody(args) {
+	const { positional } = parseArgs(args);
+	const rawSha = positional[0] || process.env.COMMIT_SHA || "";
+	const sha = normalizeCommitSha(rawSha);
+	if (!sha) {
+		throw new Error(`无效的 commit SHA："${rawSha}"，用法：node scripts/pi-adapt.mjs stamp-pr-body <40-char-sha>`);
+	}
+	const state = loadState();
+	const prBodyFile = process.env.PR_BODY_FILE || state.prBodyFile;
+	if (!prBodyFile || !existsSync(prBodyFile)) {
+		throw new Error(`找不到 PR 正文文件：${prBodyFile ?? ""}`);
+	}
+	const stamped = stampPrBodyWithCommit(readFileSync(prBodyFile, "utf8"), sha);
+	writeFileSync(prBodyFile, stamped, "utf8");
+	saveState({ ...state, publishedSha: sha });
+	console.log(`[pi-adapt:stamp-pr-body] 已写入自动发布 commit SHA 标记：${sha}`);
+}
+
 /** Step 6 辅助：在 PR 创建/更新拿到链接后，生成可选 SMTP 邮件的主题与正文文件。 */
 async function cmdEmail(args) {
 	const { positional } = parseArgs(args);
@@ -627,6 +740,9 @@ async function main() {
 		case "finalize":
 			await cmdFinalize(rest);
 			return;
+		case "stamp-pr-body":
+			cmdStampPrBody(rest);
+			return;
 		case "email":
 			await cmdEmail(rest);
 			return;
@@ -637,7 +753,7 @@ async function main() {
 			cmdDiagnostics();
 			return;
 		default:
-			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | email | publish-features | diagnostics`);
+			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | stamp-pr-body | email | publish-features | diagnostics`);
 	}
 }
 
@@ -645,7 +761,7 @@ const stage = process.argv[2] || "unknown";
 try {
 	if (stage === "check") {
 		// 新一轮检查清理固定临时资料，避免无更新或早期失败时误上传旧轮次结果。
-		for (const file of ["state.json", "run-status.json", "prompt.md", "agent.log", "report.md", "feature-proposals.json", "install.log", "baseline-check.log", "baseline-test.log", "checks.log", "failure.log"]) {
+		for (const file of ["state.json", "run-status.json", "prompt.md", "agent.log", "report.md", "feature-proposals.json", "install.log", "baseline-check.log", "baseline-test.log", "checks.log", "failure.log", "commit-msg.txt", "pr-title.txt", "pr-body.md", "email-body.md"]) {
 			rmSync(join(workdir(), file), { force: true });
 		}
 	}
