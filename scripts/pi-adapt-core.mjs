@@ -6,7 +6,8 @@
  */
 
 export const ADAPT_BRANCH = "chore/adapt-pi";
-export const ADAPT_LABEL = "pi-adapt";
+export const ADAPT_LABEL = "deepseek";
+const LEGACY_ADAPT_LABEL = "pi-adapt";
 export const PI_CODING_AGENT_PKG = "@earendil-works/pi-coding-agent";
 export const PI_TUI_PKG = "@earendil-works/pi-tui";
 
@@ -108,13 +109,20 @@ export function extractPrTargetVersion(body) {
 
 /**
  * 从未合并 PR 列表中找出当前生效的自动适配 PR：
- * 优先匹配固定分支 `chore/adapt-pi`，其次匹配带 `pi-adapt` 标签的 PR。
+ * 优先匹配固定分支 `chore/adapt-pi`，其次匹配带 `deepseek` 标签与版本标记的 PR。
+ * 兼容旧 `pi-adapt` 标签；供应商标签不能把无关的 DeepSeek PR 误认成适配 PR。
  */
 export function findAdaptPr(pulls, { branch = ADAPT_BRANCH, label = ADAPT_LABEL } = {}) {
 	if (!Array.isArray(pulls) || pulls.length === 0) return undefined;
 	const byBranch = pulls.find((pr) => pr?.head?.ref === branch);
 	if (byBranch) return byBranch;
-	return pulls.find((pr) => Array.isArray(pr?.labels) && pr.labels.some((item) => item?.name === label));
+	const labeled = pulls.find((pr) =>
+		Array.isArray(pr?.labels) && pr.labels.some((item) => item?.name === label) &&
+		(label !== ADAPT_LABEL || Boolean(extractPrTargetVersion(pr?.body))),
+	);
+	if (labeled) return labeled;
+	if (label !== ADAPT_LABEL) return undefined;
+	return pulls.find((pr) => Array.isArray(pr?.labels) && pr.labels.some((item) => item?.name === LEGACY_ADAPT_LABEL));
 }
 
 /**

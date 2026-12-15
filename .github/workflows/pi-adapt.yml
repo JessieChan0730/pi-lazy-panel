@@ -9,7 +9,8 @@ name: Pi Auto Adapt
 # 配置说明见 docs/pi-adapt.md。
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    # GitHub cron 使用 UTC：05:00 / 16:00 对应北京时间 13:00 / 次日 00:00。
+    - cron: "0 5,16 * * *"
   workflow_dispatch:
     inputs:
       target_version:
@@ -118,8 +119,8 @@ jobs:
           git commit -F "$COMMIT_MSG_FILE"
           git push --force-with-lease origin chore/adapt-pi
 
-          gh label create pi-adapt \
-            --description "Automated pi version adaptation" \
+          gh label create deepseek \
+            --description "AI adaptation powered by DeepSeek" \
             --color "1d76db" \
             --force || true
 
@@ -127,7 +128,11 @@ jobs:
             gh pr edit "$EXISTING_PR" \
               --title "$PR_TITLE" \
               --body-file "$PR_BODY_FILE" \
-              --add-label pi-adapt
+              --add-label deepseek
+            # 更新旧 PR 时迁移标签；不删除仓库里的旧标签或其他 PR 的标签。
+            if gh pr view "$EXISTING_PR" --json labels -q '.labels[].name' | grep -Fxq pi-adapt; then
+              gh pr edit "$EXISTING_PR" --remove-label pi-adapt
+            fi
             if [ "$IS_DRAFT" = "true" ]; then
               gh pr ready "$EXISTING_PR" --undo || true
             else
@@ -141,7 +146,7 @@ jobs:
               --head chore/adapt-pi
               --title "$PR_TITLE"
               --body-file "$PR_BODY_FILE"
-              --label pi-adapt
+              --label deepseek
             )
             if [ "$IS_DRAFT" = "true" ]; then
               CREATE_ARGS+=(--draft)

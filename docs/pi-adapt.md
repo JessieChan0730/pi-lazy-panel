@@ -1,10 +1,13 @@
 # pi 新版本自动适配指南
 
-仓库内置了一套基于 GitHub Actions 的自动适配工作流（`.github/workflows/pi-adapt.yml`），每 6 小时定时检测 npm 上 `@earendil-works/pi-coding-agent` 是否有新版本，有更新时自动拉取增量 `CHANGELOG.md`、通过 pi CLI 直连 DeepSeek 官方平台分析与适配、跑完仓库门禁后提 PR 通知人工 Review。
+仓库内置了一套基于 GitHub Actions 的自动适配工作流（`.github/workflows/pi-adapt.yml`），每天北京时间 **13:00 和 00:00** 定时检测 npm 上 `@earendil-works/pi-coding-agent` 是否有新版本，有更新时自动拉取增量 `CHANGELOG.md`、通过 pi CLI 直连 DeepSeek 官方平台分析与适配、跑完仓库门禁后提 PR 通知人工 Review。
+
+定时表达式为 `0 5,16 * * *`（UTC 05:00 / 16:00），每天检查两次，安排在 DeepSeek 非高峰时段。GitHub Actions 定时触发可能延迟，实际模型调用与计费时段以请求发生时为准。
 
 **核心原则**：
 - 以 `main` 分支 `package.json` 的 `devDependencies["@earendil-works/pi-coding-agent"]` 作为已适配版本基线；PR 合并后即自动记录。
 - 无新版本或已有覆盖该版本的未合并 PR（通过 PR 正文里的 `<!-- pi-adapt-target: X.Y.Z -->` 标记判断）时在 `npm install` 之前就退出，**零 AI 消耗**。
+- 自动适配 PR 使用 **`deepseek`** 标签，具体模型显示在 PR 正文中；防重仍优先识别 `chore/adapt-pi` 分支，并兼容旧 `pi-adapt` 标签。更新已有 PR 时自动移除旧标签、添加新标签；已覆盖目标版本而跳过的 PR 不会自动改标签，可在 GitHub 页面手动修改。
 - 无需修改源码时也会开一个轻量 PR（仅含 `package.json` / `package-lock.json` 与中文分析报告），合并即可更新版本基线，避免定时任务反复触发。
 
 ---
@@ -13,7 +16,7 @@
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `.github/workflows/pi-adapt.yml` | 定时（每 6 小时）与手动（`workflow_dispatch`）触发的工作流 |
+| `.github/workflows/pi-adapt.yml` | 定时（每天北京时间 13:00 / 00:00）与手动（`workflow_dispatch`）触发的工作流 |
 | `.github/prompts/pi-adapt.md` | AI 适配边界规范（P0/P1/P2 分级、代码风格、禁区、五段式中文报告模板） |
 | `scripts/pi-adapt-core.mjs` + `.d.mts` | 纯函数核心（版本比较、增量 CHANGELOG 提取、防重决策、引擎选择、Prompt/PR 拼装） |
 | `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `finalize` / `email`） |
