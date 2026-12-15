@@ -106,6 +106,8 @@ export function assemblePrompt(input: {
 	baselineCheck: CommandResult;
 	baselineTest: CommandResult;
 	reportPath: string;
+	featureProposalsPath?: string | undefined;
+	existingFeatureIssues?: Array<{ number: number; title: string; state: string; body: string | null }>;
 }): string;
 export function classifyChangedFiles(files: string[]): ChangedFilesClassification;
 export function buildPrTitle(input: {

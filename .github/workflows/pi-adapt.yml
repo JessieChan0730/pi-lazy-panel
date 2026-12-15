@@ -32,6 +32,7 @@ concurrency:
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 jobs:
   adapt:
@@ -68,6 +69,8 @@ jobs:
       - name: Prepare branch and adaptation context
         id: prepare
         if: steps.check.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
         run: node scripts/pi-adapt.mjs prepare
 
       # Step 3：复用 prepare 安装的 pi CLI，直连 DeepSeek 官方 Chat Completions
@@ -164,6 +167,16 @@ jobs:
           echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
           echo "PR ready: $PR_URL"
+
+      # P2：仅发布与插件职责相关的 Feature 提案，不实现；无代码/PR 改动时也可发布。
+      # 不让提案发布失败阻止已完成的适配 PR；失败仍使 workflow 报错，供维护者重跑。
+      - name: Publish P2 Feature issues for human review
+        if: ${{ !cancelled() && steps.check.outputs.should_run == 'true' && steps.agent.outcome == 'success' && steps.finalize.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
+          PI_ADAPT_REVIEWER: ${{ vars.PI_ADAPT_REVIEWER || github.repository_owner }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+        run: node scripts/pi-adapt.mjs publish-features
 
       # Step 6B（可选）：准备并发送 SMTP 邮件通知（未配置 SMTP Secrets 时自动跳过）
       - name: Prepare notification email

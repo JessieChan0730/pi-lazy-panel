@@ -9,6 +9,7 @@
  *   node scripts/pi-adapt.mjs run-agent
  *   node scripts/pi-adapt.mjs finalize
  *   node scripts/pi-adapt.mjs email <pr-url>
+ *   node scripts/pi-adapt.mjs publish-features
  *
  * 状态与临时文件默认落在 `os.tmpdir()/pi-adapt`（可通过 `PI_ADAPT_WORKDIR` 覆盖），
  * 不污染 git 工作区。检测到 `GITHUB_OUTPUT` 时自动写入步骤输出。
@@ -39,6 +40,7 @@ import {
 	resolveAdaptModel,
 	selectAgent,
 } from "./pi-adapt-core.mjs";
+import { githubClient, listFeatureIssues, parseFeatureProposals, publishFeatureIssues } from "./pi-adapt-features.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PACKAGE_JSON_PATH = join(ROOT, "package.json");
@@ -365,7 +367,12 @@ async function cmdPrepare(args) {
 	const template = readFileSync(PROMPT_TEMPLATE_PATH, "utf8");
 	const promptPath = join(workdir(), "prompt.md");
 	const reportPath = join(workdir(), "report.md");
-	if (existsSync(reportPath)) rmSync(reportPath, { force: true });
+	const featureProposalsPath = join(workdir(), "feature-proposals.json");
+	for (const path of [reportPath, featureProposalsPath]) {
+		if (existsSync(path)) rmSync(path, { force: true });
+	}
+	// 给 AI 已有提案快照，避免语义重复；发布时仍重新读取最新列表。
+	const existingFeatureIssues = await listFeatureIssues(githubClient(state.repo, process.env.GH_TOKEN || process.env.GITHUB_TOKEN));
 
 	const prompt = assemblePrompt({
 		template,
@@ -376,6 +383,10 @@ async function cmdPrepare(args) {
 		baselineCheck,
 		baselineTest,
 		reportPath,
+		featureProposalsPath,
+		existingFeatureIssues: existingFeatureIssues.map(({ number, title, state: issueState, body }) => ({
+			number, title, state: issueState, body: body ? body.slice(0, 1200) : null,
+		})),
 	});
 	writeFileSync(promptPath, prompt, "utf8");
 
@@ -383,6 +394,8 @@ async function cmdPrepare(args) {
 		...state,
 		promptPath,
 		reportPath,
+		featureProposalsPath,
+		incrementalEntries: incremental.entries,
 		incrementalVersions: incremental.entries.map((entry) => entry.version),
 		baselineCheckOk: baselineCheck.ok,
 		baselineTestOk: baselineTest.ok,
@@ -582,6 +595,33 @@ async function cmdEmail(args) {
 	console.log(`[pi-adapt:email] 已生成邮件摘要：${emailBodyFile}`);
 }
 
+/** P2 独立发布，不依赖 PR 有无代码改动；不实现功能、不批准提案。 */
+async function cmdPublishFeatures() {
+	const state = loadState();
+	if (!state.featureProposalsPath || !existsSync(state.featureProposalsPath)) {
+		throw new Error("AI 未生成 P2 提案 JSON（无提案也必须写空数组），拒绝猜测或发布 Issue。");
+	}
+	const proposals = parseFeatureProposals(readFileSync(state.featureProposalsPath, "utf8"), {
+		incrementalEntries: state.incrementalEntries ?? [],
+	});
+	const results = await publishFeatureIssues({
+		proposals,
+		request: githubClient(state.repo, process.env.GH_TOKEN || process.env.GITHUB_TOKEN),
+		reviewer: process.env.PI_ADAPT_REVIEWER?.trim() || state.repo.split("/")[0],
+		context: {
+			fromVersion: state.currentVersion,
+			toVersion: state.targetVersion,
+			prUrl: process.env.PR_URL || undefined,
+			runUrl: process.env.GITHUB_RUN_ID ? `https://github.com/${state.repo}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined,
+		},
+	});
+	for (const result of results) console.log(`[pi-adapt:features] ${result.action}: ${result.url}`);
+	if (results.length === 0) console.log("[pi-adapt:features] 无相关 P2 提案，不创建 Issue。");
+	if (process.env.GITHUB_STEP_SUMMARY) {
+		appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## P2 功能提案\n${results.map((item) => `- ${item.action}: ${item.url}`).join("\n") || "无相关提案。"}\n`);
+	}
+}
+
 async function main() {
 	const [command, ...rest] = process.argv.slice(2);
 	switch (command) {
@@ -600,8 +640,11 @@ async function main() {
 		case "email":
 			await cmdEmail(rest);
 			return;
+		case "publish-features":
+			await cmdPublishFeatures();
+			return;
 		default:
-			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | email`);
+			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | email | publish-features`);
 	}
 }
 
