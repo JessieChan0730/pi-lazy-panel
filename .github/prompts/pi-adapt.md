@@ -100,12 +100,24 @@
 
 ---
 
-## 四、操作禁区（严禁执行）
+## 四、操作禁区与硬边界（严禁越界，外部 workflow 将机械校验）
 
+外部 workflow 在启动你之前已经保存了升级后的基线快照，并在你结束后**先执行硬边界检查、再跑门禁**。任何越界改动都不会自动回滚，会直接中止门禁、提交、推送及 P2 Issue 发布。
+
+允许改动的范围：
+- `src/`（`.ts` 与 `src/i18n/locales/*.json`）与插件根入口 `index.ts`（禁止删除）。
+- `test/`（`.ts` / `.json`）：允许补充与调整测试，**严禁删除已有测试文件**、清空测试或新增 `test.skip` / `test.todo` / `test.only` / `{ skip: ... }` / `{ todo: ... }` / `t.skip()` 等跳过测试的行为。
+- 已有普通功能文档（`README.md`、`README.zh.md`、`docs/design.md`、`docs/keybindings.md`、`docs/keybindings.zh.md`、`docs/theme.md`）：允许同步内容，禁止删除或新建未允许的文档路径。
+
+严禁执行或修改：
 1. **禁止**执行 `git commit`、`git push`、`git tag`、`git checkout`、`git reset`、`gh pr`、`gh issue`、GitHub 写入 API 或任何修改 git 分支历史的操作（提交与开 PR 由外部 workflow 统一完成）。
-2. **禁止**执行 `npm run install:pi` 或修改用户主目录下的 `~/.pi/` 配置。
-3. **禁止**回退 `package.json` / `package-lock.json` 中 `@earendil-works/pi-coding-agent` 和 `@earendil-works/pi-tui` 的目标版本号。
-4. **禁止**顺手重构与本次 pi 版本适配无关的代码。
+2. **禁止**修改 `.github/`、门禁与自动化脚本（`scripts/`）以及 Git hooks（`.husky/`）。
+3. **禁止**修改 TypeScript、ESLint、测试、格式与工具配置（`tsconfig*.json`、`eslint.config.*`、`commitlint.config.*`、`.editorconfig`、`.npmrc`、`.gitignore` 等）。
+4. **禁止**修改 `CLAUDE.md`、`AGENTS.md` 以及流程文档（`docs/pi-adapt.md`、`docs/release.md`）。
+5. **禁止**修改 `package.json`（依赖、`scripts`、`peerDependencies` 等）与 `package-lock.json`（两个 pi 包的目标版本已由 `prepare` 升级完成，不得回退或借适配引入任何新依赖）。
+6. **禁止**在允许白名单外新增任意文件或符号链接。
+7. **禁止**执行 `npm run install:pi` 或修改用户主目录下的 `~/.pi/` 配置。
+8. **禁止**顺手重构与本次 pi 版本适配无关的代码。
 
 ---
 

@@ -7,6 +7,7 @@
  *   node scripts/pi-adapt.mjs check [--target X.Y.Z] [--force]
  *   node scripts/pi-adapt.mjs prepare [--no-git]
  *   node scripts/pi-adapt.mjs run-agent
+ *   node scripts/pi-adapt.mjs check-boundaries
  *   node scripts/pi-adapt.mjs finalize
  *   node scripts/pi-adapt.mjs stamp-pr-body <commit-sha>
  *   node scripts/pi-adapt.mjs email <pr-url>
@@ -49,6 +50,7 @@ import {
 } from "./pi-adapt-core.mjs";
 import { githubClient, listFeatureIssues, parseFeatureProposals, publishFeatureIssues } from "./pi-adapt-features.mjs";
 import { collectDiagnostics, recordDiagnosticStage, runDiagnosticCommand } from "./pi-adapt-diagnostics.mjs";
+import { captureAdaptBaseline, checkAdaptBoundaries, formatBoundaryReport } from "./pi-adapt-guard.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PACKAGE_JSON_PATH = join(ROOT, "package.json");
@@ -407,6 +409,16 @@ async function cmdPrepare(args) {
 		throw new Error(`npm install 失败（退出码 ${installRes.code}）`);
 	}
 
+	// 在启动 AI 前保存升级后的基线快照（供 AI 结束后的硬边界检查比对）。
+	const baselinePath = join(workdir(), "baseline.json");
+	const baseline = captureAdaptBaseline({
+		cwd: ROOT,
+		targetVersion: state.targetVersion,
+		tuiVersion: state.tuiVersion,
+	});
+	writeFileSync(baselinePath, `${JSON.stringify(baseline, null, "\t")}\n`, "utf8");
+	console.log(`[pi-adapt:prepare] 已保存升级后基线快照：${baselinePath}（tracked ${baseline.trackedFiles.length} 个文件）。`);
+
 	// 提取 (currentVersion, targetVersion] 增量 CHANGELOG
 	const rawChangelog = existsSync(PI_CHANGELOG_PATH) ? readFileSync(PI_CHANGELOG_PATH, "utf8") : "";
 	const incremental = extractIncrementalChangelog(rawChangelog, state.currentVersion, state.targetVersion);
@@ -433,7 +445,7 @@ async function cmdPrepare(args) {
 	const promptPath = join(workdir(), "prompt.md");
 	const reportPath = join(workdir(), "report.md");
 	const featureProposalsPath = join(workdir(), "feature-proposals.json");
-	for (const path of [reportPath, featureProposalsPath]) {
+	for (const path of [reportPath, featureProposalsPath, join(workdir(), "boundary-check.log"), join(workdir(), "boundary-report.json")]) {
 		if (existsSync(path)) rmSync(path, { force: true });
 	}
 	// 给 AI 已有提案快照，避免语义重复；发布时仍重新读取最新列表。
@@ -457,6 +469,7 @@ async function cmdPrepare(args) {
 
 	saveState({
 		...state,
+		baselinePath,
 		promptPath,
 		reportPath,
 		featureProposalsPath,
@@ -520,18 +533,89 @@ async function cmdRunAgent() {
 	console.log(`[pi-adapt:run-agent] ${agent} 执行完成。`);
 }
 
-/** Step 4: 复用 scripts/checks.mjs 跑全套门禁，产出 Commit 消息、PR 标题与正文。 */
+/** 读取 prepare 保存的基线并执行硬边界核对；越界时不回滚，保留完整现场并抛错中止后续步骤。 */
+async function verifyAdaptBoundaries(state) {
+	const baselinePath = state.baselinePath || join(workdir(), "baseline.json");
+	let baseline = null;
+	if (existsSync(baselinePath)) {
+		try {
+			baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+		} catch {
+			baseline = null;
+		}
+	}
+
+	const report = await checkAdaptBoundaries({ cwd: ROOT, baseline });
+	// 交叉校验 state 与 baseline，防止基线文件被替换成错误目标版本或错误基线提交。
+	if (baseline && typeof baseline === "object") {
+		if (state.targetVersion && baseline.targetVersion !== state.targetVersion) {
+			report.violations.push({
+				file: "baseline.json",
+				rule: "invalid-baseline",
+				message: `基线 targetVersion ("${baseline.targetVersion}") 与 state ("${state.targetVersion}") 不一致。`,
+			});
+		}
+		if (state.tuiVersion && baseline.tuiVersion !== state.tuiVersion) {
+			report.violations.push({
+				file: "baseline.json",
+				rule: "invalid-baseline",
+				message: `基线 tuiVersion ("${baseline.tuiVersion}") 与 state ("${state.tuiVersion}") 不一致。`,
+			});
+		}
+		if (state.baseHead && baseline.headSha && baseline.headSha !== state.baseHead.toLowerCase()) {
+			report.violations.push({
+				file: "baseline.json",
+				rule: "invalid-baseline",
+				message: `基线 headSha ("${baseline.headSha}") 与 state baseHead ("${state.baseHead}") 不一致。`,
+			});
+		}
+		report.ok = report.violations.length === 0;
+	}
+
+	const formatted = formatBoundaryReport(report);
+	writeFileSync(join(workdir(), "boundary-report.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+	writeFileSync(join(workdir(), "boundary-check.log"), formatted, "utf8");
+	saveState({
+		...state,
+		boundaryPassed: report.ok,
+		boundaryViolationCount: report.violations.length,
+	});
+	recordDiagnosticStage(workdir(), "check-boundaries", report.ok ? "success" : "failure", {
+		...(report.ok ? {} : { error: formatted.trim().slice(0, 12000) }),
+	});
+	console.log(`[pi-adapt:guard] ${formatted.trim()}`);
+
+	if (!report.ok) {
+		throw new Error(`AI 改动超出硬边界（共 ${report.violations.length} 项违规），已停止后续门禁、提交、推送与 P2 Issue 发布；未自动回滚工作区，请查看诊断附件与 diff。`);
+	}
+	return report;
+}
+
+/** Step 4: 在门禁之前执行 AI 改动硬边界校验，防止 AI 通过修改规则/门禁/依赖配置绕过检查。 */
+async function cmdCheckBoundaries() {
+	const state = loadState();
+	try {
+		const report = await verifyAdaptBoundaries(state);
+		writeGithubOutputs({
+			passed: "true",
+			violation_count: String(report.violations.length),
+		});
+	} catch (error) {
+		const updated = loadState();
+		writeGithubOutputs({
+			passed: "false",
+			violation_count: String(updated.boundaryViolationCount ?? 1),
+		});
+		throw error;
+	}
+}
+
+/** Step 5: 先复核改动边界，再复用 scripts/checks.mjs 跑全套门禁，产出 Commit 消息、PR 标题与正文。 */
 async function cmdFinalize() {
 	const state = loadState();
 
-	// 兜底防线：确认 AI 没有回退 package.json 里的目标版本号
-	const pkg = readPackageJson();
-	const actualVersion = pkg.devDependencies?.[PI_CODING_AGENT_PKG];
-	if (actualVersion !== state.targetVersion) {
-		throw new Error(
-			`package.json 中的 ${PI_CODING_AGENT_PKG} 版本变为 "${actualVersion}"，与目标版本 "${state.targetVersion}" 不一致，拒绝提交。`,
-		);
-	}
+	// 纵深防御：即使单独调用 finalize，也在加载任何仓库门禁脚本前先验证硬边界与目标版本号。
+	await verifyAdaptBoundaries(state);
 
 	const rawChanged = listWorkingTreeChanges();
 	const classified = classifyChangedFiles(rawChanged);
@@ -737,6 +821,9 @@ async function main() {
 		case "run-agent":
 			await cmdRunAgent(rest);
 			return;
+		case "check-boundaries":
+			await cmdCheckBoundaries();
+			return;
 		case "finalize":
 			await cmdFinalize(rest);
 			return;
@@ -753,7 +840,7 @@ async function main() {
 			cmdDiagnostics();
 			return;
 		default:
-			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | stamp-pr-body | email | publish-features | diagnostics`);
+			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | check-boundaries | finalize | stamp-pr-body | email | publish-features | diagnostics`);
 	}
 }
 
@@ -761,7 +848,7 @@ const stage = process.argv[2] || "unknown";
 try {
 	if (stage === "check") {
 		// 新一轮检查清理固定临时资料，避免无更新或早期失败时误上传旧轮次结果。
-		for (const file of ["state.json", "run-status.json", "prompt.md", "agent.log", "report.md", "feature-proposals.json", "install.log", "baseline-check.log", "baseline-test.log", "checks.log", "failure.log", "commit-msg.txt", "pr-title.txt", "pr-body.md", "email-body.md"]) {
+		for (const file of ["state.json", "baseline.json", "run-status.json", "prompt.md", "agent.log", "report.md", "feature-proposals.json", "install.log", "baseline-check.log", "baseline-test.log", "boundary-check.log", "boundary-report.json", "checks.log", "failure.log", "commit-msg.txt", "pr-title.txt", "pr-body.md", "email-body.md"]) {
 			rmSync(join(workdir(), file), { force: true });
 		}
 	}

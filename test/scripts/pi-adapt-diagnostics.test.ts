@@ -215,7 +215,7 @@ test("pi-adapt CLI: failed fake AI keeps partial log, report and diff; diagnosti
 	try {
 		const scripts = join(f.repo, "scripts");
 		mkdirSync(scripts);
-		for (const name of ["pi-adapt.mjs", "pi-adapt-core.mjs", "pi-adapt-features.mjs", "pi-adapt-diagnostics.mjs"]) {
+		for (const name of ["pi-adapt.mjs", "pi-adapt-core.mjs", "pi-adapt-features.mjs", "pi-adapt-diagnostics.mjs", "pi-adapt-guard.mjs"]) {
 			copyFileSync(fileURLToPath(new URL(`../../scripts/${name}`, import.meta.url)), join(scripts, name));
 		}
 		const piDir = join(f.repo, "node_modules", "@earendil-works", "pi-coding-agent");

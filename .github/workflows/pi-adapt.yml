@@ -84,10 +84,16 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: node scripts/pi-adapt.mjs run-agent
 
-      # Step 4：复用 scripts/checks.mjs 跑全套代码门禁并生成提交消息与 PR 正文
+      # Step 4：AI 改动硬边界检查（先于门禁运行；越界时不自动回滚，直接停止门禁、提交、推送与 P2 Issue 发布，仅上传完整诊断与 diff）
+      - name: Check AI change boundaries
+        id: guard
+        if: steps.check.outputs.should_run == 'true'
+        run: node scripts/pi-adapt.mjs check-boundaries
+
+      # Step 5：复用 scripts/checks.mjs 跑全套代码门禁并生成提交消息与 PR 正文
       - name: Run checks and build PR content
         id: finalize
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.check.outputs.should_run == 'true' && steps.guard.outputs.passed == 'true'
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
@@ -95,10 +101,10 @@ jobs:
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
         run: node scripts/pi-adapt.mjs finalize
 
-      # Step 5：统一提交单个 Conventional Commit、带远端 SHA lease 推送分支并创建或更新 PR
+      # Step 6：统一提交单个 Conventional Commit、带远端 SHA lease 推送分支并创建或更新 PR
       - name: Commit, push and open/update PR
         id: pr
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.check.outputs.should_run == 'true' && steps.guard.outputs.passed == 'true'
         env:
           GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
           EXISTING_PR: ${{ steps.check.outputs.existing_pr_number }}
@@ -202,8 +208,9 @@ jobs:
 
       # P2：仅发布与插件职责相关的 Feature 提案，不实现；无代码/PR 改动时也可发布。
       # 不让提案发布失败阻止已完成的适配 PR；失败仍使 workflow 报错，供维护者重跑。
+      # 若改动越界（guard 未通过），同样停止 P2 Issue 发布，留待人工判断。
       - name: Publish P2 Feature issues for human review
-        if: ${{ !cancelled() && steps.check.outputs.should_run == 'true' && steps.agent.outcome == 'success' && steps.finalize.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.check.outputs.should_run == 'true' && steps.agent.outcome == 'success' && steps.guard.outcome == 'success' && steps.guard.outputs.passed == 'true' && steps.finalize.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
           PI_ADAPT_REVIEWER: ${{ vars.PI_ADAPT_REVIEWER || github.repository_owner }}
