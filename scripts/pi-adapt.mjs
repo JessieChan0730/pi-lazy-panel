@@ -7,14 +7,18 @@
  *   node scripts/pi-adapt.mjs check [--target X.Y.Z] [--force]
  *   node scripts/pi-adapt.mjs prepare [--no-git]
  *   node scripts/pi-adapt.mjs run-agent
+ *   node scripts/pi-adapt.mjs check-boundaries
  *   node scripts/pi-adapt.mjs finalize
+ *   node scripts/pi-adapt.mjs stamp-pr-body <commit-sha>
  *   node scripts/pi-adapt.mjs email <pr-url>
+ *   node scripts/pi-adapt.mjs publish-features
+ *   node scripts/pi-adapt.mjs diagnostics
  *
  * 状态与临时文件默认落在 `os.tmpdir()/pi-adapt`（可通过 `PI_ADAPT_WORKDIR` 覆盖），
  * 不污染 git 工作区。检测到 `GITHUB_OUTPUT` 时自动写入步骤输出。
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -32,13 +36,21 @@ import {
 	buildPrBody,
 	buildPrTitle,
 	classifyChangedFiles,
+	compareVersions,
 	decideAdapt,
 	extractIncrementalChangelog,
+	extractPrTargetVersion,
 	findAdaptPr,
+	normalizeCommitSha,
 	parseVersion,
+	postProtectedPrNotice,
 	resolveAdaptModel,
 	selectAgent,
+	stampPrBodyWithCommit,
 } from "./pi-adapt-core.mjs";
+import { githubClient, listFeatureIssues, parseFeatureProposals, publishFeatureIssues } from "./pi-adapt-features.mjs";
+import { collectDiagnostics, recordDiagnosticStage, runDiagnosticCommand } from "./pi-adapt-diagnostics.mjs";
+import { captureAdaptBaseline, checkAdaptBoundaries, formatBoundaryReport } from "./pi-adapt-guard.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PACKAGE_JSON_PATH = join(ROOT, "package.json");
@@ -140,46 +152,52 @@ async function fetchOpenPulls(repo, token) {
 	return response.json();
 }
 
-/** 执行子进程并收集 stdout + stderr（可选流式透传到当前终端）。 */
-function runCommand(command, args, { input, stream = false, timeoutMs = 0, shell = false, env = process.env } = {}) {
-	return new Promise((resolve) => {
-		const child = spawn(command, args, {
-			cwd: ROOT,
-			env,
-			stdio: ["pipe", "pipe", "pipe"],
-			windowsHide: true,
-			shell,
+/** 轻量 GitHub REST 请求器，供 PR 保护提示评论读写使用。 */
+function createGithubRequest(repo, token) {
+	if (!/^[\w.-]+\/[\w.-]+$/.test(repo) || !token?.trim()) {
+		throw new Error("读写 PR 保护提示评论需要有效仓库与 GH_TOKEN / GITHUB_TOKEN。");
+	}
+	return async function request(path, method = "GET", body) {
+		const response = await fetch(`https://api.github.com/repos/${repo}/${path}`, {
+			method,
+			headers: {
+				Accept: "application/vnd.github+json",
+				Authorization: `Bearer ${token}`,
+				"X-GitHub-Api-Version": "2022-11-28",
+				"Content-Type": "application/json",
+			},
+			...(body ? { body: JSON.stringify(body) } : {}),
 		});
-		let output = "";
-		let timedOut = false;
-		let timer;
-		if (timeoutMs > 0) {
-			timer = setTimeout(() => {
-				timedOut = true;
-				child.kill("SIGTERM");
-			}, timeoutMs);
+		if (!response.ok) {
+			throw new Error(`GitHub API ${method} ${path} 失败 (${response.status})：${await response.text()}`);
 		}
+		return response.json();
+	};
+}
 
-		child.stdout.on("data", (chunk) => {
-			const text = chunk.toString("utf8");
-			output += text;
-			if (stream) process.stdout.write(text);
-		});
-		child.stderr.on("data", (chunk) => {
-			const text = chunk.toString("utf8");
-			output += text;
-			if (stream) process.stderr.write(text);
-		});
-		child.on("error", (error) => {
-			if (timer) clearTimeout(timer);
-			resolve({ ok: false, code: 1, timedOut, output: `${output}${error.message}\n` });
-		});
-		child.on("close", (code) => {
-			if (timer) clearTimeout(timer);
-			resolve({ ok: code === 0 && !timedOut, code: code ?? 1, timedOut, output });
-		});
-		child.stdin.end(input ?? "");
-	});
+/** 读取远端适配分支当前 SHA；远端尚无该分支返回 null，查询失败则抛错（fail-closed）。 */
+function fetchRemoteBranchSha(branch = ADAPT_BRANCH) {
+	const lines = runGit(["ls-remote", "--heads", "origin", `refs/heads/${branch}`]);
+	if (lines.length === 0) return null;
+	const firstToken = lines[0].trim().split(/\s+/)[0];
+	const sha = normalizeCommitSha(firstToken);
+	if (!sha) {
+		throw new Error(`无法解析远端分支 ${branch} 的 SHA：${lines[0]}`);
+	}
+	return sha;
+}
+
+/** 构造当前 GitHub Actions 运行日志链接（本地运行时返回 undefined）。 */
+function currentWorkflowRunUrl() {
+	if (process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID) {
+		return `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
+	}
+	return undefined;
+}
+
+/** 临时日志持续落盘，附件阶段才生成脱敏副本；原始日志不进入工作区或 Artifact。 */
+function runCommand(command, args, options = {}) {
+	return runDiagnosticCommand(command, args, { ...options, cwd: ROOT });
 }
 
 function parseBool(value) {
@@ -267,7 +285,21 @@ async function cmdCheck(args) {
 		);
 	}
 
-	const decision = decideAdapt({ currentVersion, latestVersion, existingPr, force });
+	const parsedCurrent = parseVersion(currentVersion);
+	const parsedLatest = parseVersion(latestVersion);
+	const parsedPrTarget = parseVersion(extractPrTargetVersion(existingPr?.body));
+	const skipBeforeRemoteCheck =
+		!parsedCurrent ||
+		!parsedLatest ||
+		(!force && (
+			compareVersions(parsedLatest, parsedCurrent) <= 0 ||
+			Boolean(existingPr && parsedPrTarget && compareVersions(parsedPrTarget, parsedLatest) >= 0)
+		));
+
+	// 仅在需要继续适配或校验已有 PR 保护状态时查询远端分支 SHA，无更新时保持零额外开销。
+	const remoteBranchSha = skipBeforeRemoteCheck ? null : fetchRemoteBranchSha(ADAPT_BRANCH);
+
+	const decision = decideAdapt({ currentVersion, latestVersion, existingPr, remoteBranchSha, force });
 	console.log(`[pi-adapt:check] ${decision.message}`);
 
 	let agent = "";
@@ -288,26 +320,55 @@ async function cmdCheck(args) {
 	}
 
 	const state = {
+		baseHead: runGit(["rev-parse", "HEAD"])[0],
 		repo,
 		shouldRun: decision.shouldRun,
 		reason: decision.reason,
+		protectionReason: decision.protectionReason ?? null,
 		currentVersion: decision.currentVersion ?? currentVersion ?? "",
 		targetVersion: decision.targetVersion ?? latestVersion ?? "",
 		tuiVersion,
 		existingPrNumber: decision.existingPrNumber ?? null,
 		existingPrTarget: decision.existingPrTarget ?? null,
+		lastPublishedSha: decision.lastPublishedSha ?? null,
+		remoteBranchSha: decision.remoteBranchSha ?? null,
+		expectedRemoteSha: decision.expectedRemoteSha ?? "",
 		agent,
 		model,
 	};
 	saveState(state);
 
+	if (decision.shouldNotifyPr && decision.existingPrNumber) {
+		if (flags["dry-run"]) {
+			console.log(`[pi-adapt:check] dry-run 模式跳过在 PR #${decision.existingPrNumber} 上发布保护提示评论。`);
+		} else {
+			const notice = await postProtectedPrNotice({
+				prNumber: decision.existingPrNumber,
+				targetVersion: state.targetVersion,
+				currentVersion: state.currentVersion,
+				protectionReason: decision.protectionReason,
+				publishedSha: decision.lastPublishedSha,
+				remoteBranchSha: decision.remoteBranchSha,
+				runUrl: currentWorkflowRunUrl(),
+				request: createGithubRequest(repo, token),
+			});
+			if (notice.posted) {
+				console.log(`[pi-adapt:check] 已在 PR #${decision.existingPrNumber} 留下人工修改保护提示（目标版本 ${state.targetVersion}）。`);
+			} else {
+				console.log(`[pi-adapt:check] PR #${decision.existingPrNumber} 已有目标版本 ${state.targetVersion} 的保护提示，跳过重复评论。`);
+			}
+		}
+	}
+
 	writeGithubOutputs({
 		should_run: decision.shouldRun ? "true" : "false",
 		reason: decision.reason,
+		protection_reason: decision.protectionReason ?? "",
 		current_version: state.currentVersion,
 		target_version: state.targetVersion,
 		tui_version: state.tuiVersion,
 		existing_pr_number: state.existingPrNumber ?? "",
+		expected_remote_sha: state.expectedRemoteSha,
 		agent,
 	});
 }
@@ -316,6 +377,9 @@ async function cmdCheck(args) {
 async function cmdPrepare(args) {
 	const { flags } = parseArgs(args);
 	const state = loadState();
+	if (state.shouldRun === false) {
+		throw new Error(`check 阶段已阻止执行（${state.reason ?? "unknown"}），拒绝重置分支 ${ADAPT_BRANCH}。`);
+	}
 	if (!state.targetVersion || !state.tuiVersion) {
 		throw new Error("状态文件缺少 targetVersion / tuiVersion，请先执行 check。");
 	}
@@ -339,10 +403,21 @@ async function cmdPrepare(args) {
 	const installRes = await runCommand(npmCmd, ["install"], {
 		stream: true,
 		shell: process.platform === "win32",
+		logPath: join(workdir(), "install.log"),
 	});
 	if (!installRes.ok) {
 		throw new Error(`npm install 失败（退出码 ${installRes.code}）`);
 	}
+
+	// 在启动 AI 前保存升级后的基线快照（供 AI 结束后的硬边界检查比对）。
+	const baselinePath = join(workdir(), "baseline.json");
+	const baseline = captureAdaptBaseline({
+		cwd: ROOT,
+		targetVersion: state.targetVersion,
+		tuiVersion: state.tuiVersion,
+	});
+	writeFileSync(baselinePath, `${JSON.stringify(baseline, null, "\t")}\n`, "utf8");
+	console.log(`[pi-adapt:prepare] 已保存升级后基线快照：${baselinePath}（tracked ${baseline.trackedFiles.length} 个文件）。`);
 
 	// 提取 (currentVersion, targetVersion] 增量 CHANGELOG
 	const rawChangelog = existsSync(PI_CHANGELOG_PATH) ? readFileSync(PI_CHANGELOG_PATH, "utf8") : "";
@@ -351,11 +426,15 @@ async function cmdPrepare(args) {
 
 	// 跑基线 tsc 与单元测试（失败属于预期信号，直接收集给 AI）
 	console.log("[pi-adapt:prepare] 运行基线 tsc --noEmit...");
-	const baselineCheck = await runCommand(process.execPath, [require.resolve("typescript/bin/tsc"), "--noEmit"]);
+	const baselineCheck = await runCommand(process.execPath, [require.resolve("typescript/bin/tsc"), "--noEmit"], {
+		logPath: join(workdir(), "baseline-check.log"),
+	});
 	console.log(`[pi-adapt:prepare] 基线 typecheck: ${baselineCheck.ok ? "通过" : "存在报错"}`);
 
 	console.log("[pi-adapt:prepare] 运行基线 npm test...");
-	const baselineTest = await runCommand(process.execPath, ["--import", "tsx", "--test", "--test-reporter=dot", "test/**/*.test.ts"]);
+	const baselineTest = await runCommand(process.execPath, ["--import", "tsx", "--test", "--test-reporter=dot", "test/**/*.test.ts"], {
+		logPath: join(workdir(), "baseline-test.log"),
+	});
 	console.log(`[pi-adapt:prepare] 基线 test: ${baselineTest.ok ? "通过" : "存在报错"}`);
 
 	// 拼装 Prompt 并写入临时目录（不污染 git 工作区）
@@ -365,7 +444,12 @@ async function cmdPrepare(args) {
 	const template = readFileSync(PROMPT_TEMPLATE_PATH, "utf8");
 	const promptPath = join(workdir(), "prompt.md");
 	const reportPath = join(workdir(), "report.md");
-	if (existsSync(reportPath)) rmSync(reportPath, { force: true });
+	const featureProposalsPath = join(workdir(), "feature-proposals.json");
+	for (const path of [reportPath, featureProposalsPath, join(workdir(), "boundary-check.log"), join(workdir(), "boundary-report.json")]) {
+		if (existsSync(path)) rmSync(path, { force: true });
+	}
+	// 给 AI 已有提案快照，避免语义重复；发布时仍重新读取最新列表。
+	const existingFeatureIssues = await listFeatureIssues(githubClient(state.repo, process.env.GH_TOKEN || process.env.GITHUB_TOKEN));
 
 	const prompt = assemblePrompt({
 		template,
@@ -376,13 +460,20 @@ async function cmdPrepare(args) {
 		baselineCheck,
 		baselineTest,
 		reportPath,
+		featureProposalsPath,
+		existingFeatureIssues: existingFeatureIssues.map(({ number, title, state: issueState, body }) => ({
+			number, title, state: issueState, body: body ? body.slice(0, 1200) : null,
+		})),
 	});
 	writeFileSync(promptPath, prompt, "utf8");
 
 	saveState({
 		...state,
+		baselinePath,
 		promptPath,
 		reportPath,
+		featureProposalsPath,
+		incrementalEntries: incremental.entries,
 		incrementalVersions: incremental.entries.map((entry) => entry.version),
 		baselineCheckOk: baselineCheck.ok,
 		baselineTestOk: baselineTest.ok,
@@ -420,15 +511,17 @@ async function cmdRunAgent() {
 	rmSync(agentDir, { recursive: true, force: true });
 	mkdirSync(agentDir, { recursive: true });
 
+	saveState({ ...state, agent, model });
 	console.log(`[pi-adapt:run-agent] 启动 ${agent}${model ? ` (model: ${model})` : ""}，超时 ${(timeoutMs / 60000).toFixed(0)} 分钟...`);
 	const result = await runCommand(process.execPath, args, {
 		input: prompt,
 		env: { ...buildAgentEnv(agent, process.env), PI_CODING_AGENT_DIR: agentDir },
 		stream: true,
 		timeoutMs,
+		logPath: join(workdir(), "agent.log"),
 	});
 
-	saveState({ ...state, agent, model, agentExitCode: result.code });
+	saveState({ ...state, agent, model, agentExitCode: result.code, agentTimedOut: result.timedOut, agentSignal: result.signal });
 	writeGithubOutputs({ agent, model });
 
 	if (result.timedOut) {
@@ -440,18 +533,89 @@ async function cmdRunAgent() {
 	console.log(`[pi-adapt:run-agent] ${agent} 执行完成。`);
 }
 
-/** Step 4: 复用 scripts/checks.mjs 跑全套门禁，产出 Commit 消息、PR 标题与正文。 */
+/** 读取 prepare 保存的基线并执行硬边界核对；越界时不回滚，保留完整现场并抛错中止后续步骤。 */
+async function verifyAdaptBoundaries(state) {
+	const baselinePath = state.baselinePath || join(workdir(), "baseline.json");
+	let baseline = null;
+	if (existsSync(baselinePath)) {
+		try {
+			baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+		} catch {
+			baseline = null;
+		}
+	}
+
+	const report = await checkAdaptBoundaries({ cwd: ROOT, baseline });
+	// 交叉校验 state 与 baseline，防止基线文件被替换成错误目标版本或错误基线提交。
+	if (baseline && typeof baseline === "object") {
+		if (state.targetVersion && baseline.targetVersion !== state.targetVersion) {
+			report.violations.push({
+				file: "baseline.json",
+				rule: "invalid-baseline",
+				message: `基线 targetVersion ("${baseline.targetVersion}") 与 state ("${state.targetVersion}") 不一致。`,
+			});
+		}
+		if (state.tuiVersion && baseline.tuiVersion !== state.tuiVersion) {
+			report.violations.push({
+				file: "baseline.json",
+				rule: "invalid-baseline",
+				message: `基线 tuiVersion ("${baseline.tuiVersion}") 与 state ("${state.tuiVersion}") 不一致。`,
+			});
+		}
+		if (state.baseHead && baseline.headSha && baseline.headSha !== state.baseHead.toLowerCase()) {
+			report.violations.push({
+				file: "baseline.json",
+				rule: "invalid-baseline",
+				message: `基线 headSha ("${baseline.headSha}") 与 state baseHead ("${state.baseHead}") 不一致。`,
+			});
+		}
+		report.ok = report.violations.length === 0;
+	}
+
+	const formatted = formatBoundaryReport(report);
+	writeFileSync(join(workdir(), "boundary-report.json"), `${JSON.stringify(report, null, 2)}\n`, "utf8");
+	writeFileSync(join(workdir(), "boundary-check.log"), formatted, "utf8");
+	saveState({
+		...state,
+		boundaryPassed: report.ok,
+		boundaryViolationCount: report.violations.length,
+	});
+	recordDiagnosticStage(workdir(), "check-boundaries", report.ok ? "success" : "failure", {
+		...(report.ok ? {} : { error: formatted.trim().slice(0, 12000) }),
+	});
+	console.log(`[pi-adapt:guard] ${formatted.trim()}`);
+
+	if (!report.ok) {
+		throw new Error(`AI 改动超出硬边界（共 ${report.violations.length} 项违规），已停止后续门禁、提交、推送与 P2 Issue 发布；未自动回滚工作区，请查看诊断附件与 diff。`);
+	}
+	return report;
+}
+
+/** Step 4: 在门禁之前执行 AI 改动硬边界校验，防止 AI 通过修改规则/门禁/依赖配置绕过检查。 */
+async function cmdCheckBoundaries() {
+	const state = loadState();
+	try {
+		const report = await verifyAdaptBoundaries(state);
+		writeGithubOutputs({
+			passed: "true",
+			violation_count: String(report.violations.length),
+		});
+	} catch (error) {
+		const updated = loadState();
+		writeGithubOutputs({
+			passed: "false",
+			violation_count: String(updated.boundaryViolationCount ?? 1),
+		});
+		throw error;
+	}
+}
+
+/** Step 5: 先复核改动边界，再复用 scripts/checks.mjs 跑全套门禁，产出 Commit 消息、PR 标题与正文。 */
 async function cmdFinalize() {
 	const state = loadState();
 
-	// 兜底防线：确认 AI 没有回退 package.json 里的目标版本号
-	const pkg = readPackageJson();
-	const actualVersion = pkg.devDependencies?.[PI_CODING_AGENT_PKG];
-	if (actualVersion !== state.targetVersion) {
-		throw new Error(
-			`package.json 中的 ${PI_CODING_AGENT_PKG} 版本变为 "${actualVersion}"，与目标版本 "${state.targetVersion}" 不一致，拒绝提交。`,
-		);
-	}
+	// 纵深防御：即使单独调用 finalize，也在加载任何仓库门禁脚本前先验证硬边界与目标版本号。
+	await verifyAdaptBoundaries(state);
 
 	const rawChanged = listWorkingTreeChanges();
 	const classified = classifyChangedFiles(rawChanged);
@@ -469,6 +633,11 @@ async function cmdFinalize() {
 		files: classified.codeFiles,
 		skip: ["commit messages"],
 	});
+
+	writeFileSync(join(workdir(), "checks.log"), results.map((item) =>
+		`── ${item.name}: ${item.ok ? "passed" : "failed"} (${item.ms}ms) ──\n${item.output}\n`,
+	).join("\n"), "utf8");
+	recordDiagnosticStage(workdir(), "checks", checksPassed ? "success" : "failure");
 
 	for (const r of results.filter((item) => !item.ok)) {
 		console.log(`\n── ${r.name} ${"─".repeat(Math.max(0, 60 - r.name.length))}\n${r.output.trim()}`);
@@ -551,6 +720,25 @@ async function cmdFinalize() {
 	});
 }
 
+/** Step 5 辅助：在 git push 成功后将本次自动发布的 commit SHA 写入 PR 正文标记。 */
+function cmdStampPrBody(args) {
+	const { positional } = parseArgs(args);
+	const rawSha = positional[0] || process.env.COMMIT_SHA || "";
+	const sha = normalizeCommitSha(rawSha);
+	if (!sha) {
+		throw new Error(`无效的 commit SHA："${rawSha}"，用法：node scripts/pi-adapt.mjs stamp-pr-body <40-char-sha>`);
+	}
+	const state = loadState();
+	const prBodyFile = process.env.PR_BODY_FILE || state.prBodyFile;
+	if (!prBodyFile || !existsSync(prBodyFile)) {
+		throw new Error(`找不到 PR 正文文件：${prBodyFile ?? ""}`);
+	}
+	const stamped = stampPrBodyWithCommit(readFileSync(prBodyFile, "utf8"), sha);
+	writeFileSync(prBodyFile, stamped, "utf8");
+	saveState({ ...state, publishedSha: sha });
+	console.log(`[pi-adapt:stamp-pr-body] 已写入自动发布 commit SHA 标记：${sha}`);
+}
+
 /** Step 6 辅助：在 PR 创建/更新拿到链接后，生成可选 SMTP 邮件的主题与正文文件。 */
 async function cmdEmail(args) {
 	const { positional } = parseArgs(args);
@@ -582,6 +770,45 @@ async function cmdEmail(args) {
 	console.log(`[pi-adapt:email] 已生成邮件摘要：${emailBodyFile}`);
 }
 
+/** P2 独立发布，不依赖 PR 有无代码改动；不实现功能、不批准提案。 */
+async function cmdPublishFeatures() {
+	const state = loadState();
+	if (!state.featureProposalsPath || !existsSync(state.featureProposalsPath)) {
+		throw new Error("AI 未生成 P2 提案 JSON（无提案也必须写空数组），拒绝猜测或发布 Issue。");
+	}
+	const proposals = parseFeatureProposals(readFileSync(state.featureProposalsPath, "utf8"), {
+		incrementalEntries: state.incrementalEntries ?? [],
+	});
+	const results = await publishFeatureIssues({
+		proposals,
+		request: githubClient(state.repo, process.env.GH_TOKEN || process.env.GITHUB_TOKEN),
+		reviewer: process.env.PI_ADAPT_REVIEWER?.trim() || state.repo.split("/")[0],
+		context: {
+			fromVersion: state.currentVersion,
+			toVersion: state.targetVersion,
+			prUrl: process.env.PR_URL || undefined,
+			runUrl: process.env.GITHUB_RUN_ID ? `https://github.com/${state.repo}/actions/runs/${process.env.GITHUB_RUN_ID}` : undefined,
+		},
+	});
+	for (const result of results) console.log(`[pi-adapt:features] ${result.action}: ${result.url}`);
+	if (results.length === 0) console.log("[pi-adapt:features] 无相关 P2 提案，不创建 Issue。");
+	if (process.env.GITHUB_STEP_SUMMARY) {
+		appendFileSync(process.env.GITHUB_STEP_SUMMARY, `\n## P2 功能提案\n${results.map((item) => `- ${item.action}: ${item.url}`).join("\n") || "无相关提案。"}\n`);
+	}
+}
+
+/** 收尾仅生成脱敏附件，不执行 AI、门禁、提交或 GitHub 写入。 */
+function cmdDiagnostics() {
+	const collected = collectDiagnostics({
+		workdir: workdir(),
+		outputDir: process.env.PI_ADAPT_DIAGNOSTICS_DIR || join(tmpdir(), "pi-adapt-diagnostics"),
+		cwd: ROOT,
+	});
+	writeGithubOutputs({ diagnostics_dir: collected.outputDir });
+	if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, collected.summary, "utf8");
+	console.log(`[pi-adapt:diagnostics] 已生成脱敏附件：${collected.outputDir}`);
+}
+
 async function main() {
 	const [command, ...rest] = process.argv.slice(2);
 	switch (command) {
@@ -594,20 +821,48 @@ async function main() {
 		case "run-agent":
 			await cmdRunAgent(rest);
 			return;
+		case "check-boundaries":
+			await cmdCheckBoundaries();
+			return;
 		case "finalize":
 			await cmdFinalize(rest);
+			return;
+		case "stamp-pr-body":
+			cmdStampPrBody(rest);
 			return;
 		case "email":
 			await cmdEmail(rest);
 			return;
+		case "publish-features":
+			await cmdPublishFeatures();
+			return;
+		case "diagnostics":
+			cmdDiagnostics();
+			return;
 		default:
-			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | email`);
+			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | check-boundaries | finalize | stamp-pr-body | email | publish-features | diagnostics`);
 	}
 }
 
+const stage = process.argv[2] || "unknown";
 try {
+	if (stage === "check") {
+		// 新一轮检查清理固定临时资料，避免无更新或早期失败时误上传旧轮次结果。
+		for (const file of ["state.json", "baseline.json", "run-status.json", "prompt.md", "agent.log", "report.md", "feature-proposals.json", "install.log", "baseline-check.log", "baseline-test.log", "boundary-check.log", "boundary-report.json", "checks.log", "failure.log", "commit-msg.txt", "pr-title.txt", "pr-body.md", "email-body.md"]) {
+			rmSync(join(workdir(), file), { force: true });
+		}
+	}
+	if (stage !== "diagnostics") recordDiagnosticStage(workdir(), stage, "in_progress");
 	await main();
+	if (stage !== "diagnostics") recordDiagnosticStage(workdir(), stage, "success");
 } catch (error) {
-	console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+	const message = error instanceof Error ? error.message : String(error);
+	try {
+		if (stage !== "diagnostics") {
+			recordDiagnosticStage(workdir(), stage, "failure", { error: message });
+			appendFileSync(join(workdir(), "failure.log"), `[${stage}] ${message}\n`, "utf8");
+		}
+	} catch { /* 诊断落盘失败不能掩盖原始异常。 */ }
+	console.error(`::error::${message}`);
 	process.exitCode = 1;
 }

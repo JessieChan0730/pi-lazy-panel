@@ -19,7 +19,7 @@ on:
         required: false
         default: ""
       force:
-        description: "忽略版本/已有 PR 防重检查，强制执行"
+        description: "忽略版本/已有 PR 防重检查，强制执行（不绕过人工修改保护）"
         type: boolean
         required: false
         default: false
@@ -32,6 +32,7 @@ concurrency:
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 jobs:
   adapt:
@@ -68,11 +69,14 @@ jobs:
       - name: Prepare branch and adaptation context
         id: prepare
         if: steps.check.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
         run: node scripts/pi-adapt.mjs prepare
 
       # Step 3：复用 prepare 安装的 pi CLI，直连 DeepSeek 官方 Chat Completions
       - name: Run DeepSeek coding agent
         id: agent
+        timeout-minutes: 22
         if: steps.check.outputs.should_run == 'true'
         env:
           PI_ADAPT_AGENT: deepseek
@@ -80,10 +84,16 @@ jobs:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: node scripts/pi-adapt.mjs run-agent
 
-      # Step 4：复用 scripts/checks.mjs 跑全套代码门禁并生成提交消息与 PR 正文
+      # Step 4：AI 改动硬边界检查（先于门禁运行；越界时不自动回滚，直接停止门禁、提交、推送与 P2 Issue 发布，仅上传完整诊断与 diff）
+      - name: Check AI change boundaries
+        id: guard
+        if: steps.check.outputs.should_run == 'true'
+        run: node scripts/pi-adapt.mjs check-boundaries
+
+      # Step 5：复用 scripts/checks.mjs 跑全套代码门禁并生成提交消息与 PR 正文
       - name: Run checks and build PR content
         id: finalize
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.check.outputs.should_run == 'true' && steps.guard.outputs.passed == 'true'
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
@@ -91,13 +101,14 @@ jobs:
           NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
         run: node scripts/pi-adapt.mjs finalize
 
-      # Step 5：统一提交单个 Conventional Commit、推送分支并创建或更新 PR
+      # Step 6：统一提交单个 Conventional Commit、带远端 SHA lease 推送分支并创建或更新 PR
       - name: Commit, push and open/update PR
         id: pr
-        if: steps.check.outputs.should_run == 'true'
+        if: steps.check.outputs.should_run == 'true' && steps.guard.outputs.passed == 'true'
         env:
           GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
           EXISTING_PR: ${{ steps.check.outputs.existing_pr_number }}
+          EXPECTED_REMOTE_SHA: ${{ steps.check.outputs.expected_remote_sha }}
           IS_DRAFT: ${{ steps.finalize.outputs.is_draft }}
           COMMIT_MSG_FILE: ${{ steps.finalize.outputs.commit_msg_file }}
           PR_TITLE: ${{ steps.finalize.outputs.pr_title }}
@@ -117,11 +128,41 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -F "$COMMIT_MSG_FILE"
-          git push --force-with-lease origin chore/adapt-pi
+          COMMIT_SHA="$(git rev-parse HEAD)"
+
+          if [ -n "$EXPECTED_REMOTE_SHA" ] && ! [[ "$EXPECTED_REMOTE_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::无效的远端 SHA lease：$EXPECTED_REMOTE_SHA"
+            exit 1
+          fi
+
+          PR_LABELS=""
+          if [ -n "$EXISTING_PR" ]; then
+            if [ -z "$EXPECTED_REMOTE_SHA" ]; then
+              echo "::error::更新已有 PR #$EXISTING_PR 缺少远端 SHA lease，已中止推送以保护人工修改。"
+              exit 1
+            fi
+            # 推送前二次确认未在 AI 运行期间添加 manual-in-progress 标签（拉取失败按 fail-closed 中止）。
+            PR_LABELS="$(gh pr view "$EXISTING_PR" --json labels -q '.labels[].name')"
+            if printf '%s\n' "$PR_LABELS" | grep -Fixq manual-in-progress; then
+              echo "::error::PR #$EXISTING_PR 带有 manual-in-progress 标签，已中止推送以保护人工修改。"
+              exit 1
+            fi
+          fi
+
+          # 显式指定本次 check 阶段校验过的远端 SHA 作为 lease，防止 AI 运行期间新增人工提交后被覆盖。
+          git push --force-with-lease="refs/heads/chore/adapt-pi:${EXPECTED_REMOTE_SHA}" origin chore/adapt-pi
+
+          # 仅在推送成功后将本次自动发布的 commit SHA 写入 PR 正文隐藏标记，供下次比对。
+          node scripts/pi-adapt.mjs stamp-pr-body "$COMMIT_SHA"
 
           gh label create deepseek \
             --description "AI adaptation powered by DeepSeek" \
             --color "1d76db" \
+            --force || true
+
+          gh label create manual-in-progress \
+            --description "Pause automated pi adaptation updates for this PR" \
+            --color "d93f0b" \
             --force || true
 
           if [ -n "$EXISTING_PR" ]; then
@@ -130,7 +171,7 @@ jobs:
               --body-file "$PR_BODY_FILE" \
               --add-label deepseek
             # 更新旧 PR 时迁移标签；不删除仓库里的旧标签或其他 PR 的标签。
-            if gh pr view "$EXISTING_PR" --json labels -q '.labels[].name' | grep -Fxq pi-adapt; then
+            if printf '%s\n' "$PR_LABELS" | grep -Fxq pi-adapt; then
               gh pr edit "$EXISTING_PR" --remove-label pi-adapt
             fi
             if [ "$IS_DRAFT" = "true" ]; then
@@ -165,6 +206,17 @@ jobs:
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
           echo "PR ready: $PR_URL"
 
+      # P2：仅发布与插件职责相关的 Feature 提案，不实现；无代码/PR 改动时也可发布。
+      # 不让提案发布失败阻止已完成的适配 PR；失败仍使 workflow 报错，供维护者重跑。
+      # 若改动越界（guard 未通过），同样停止 P2 Issue 发布，留待人工判断。
+      - name: Publish P2 Feature issues for human review
+        if: ${{ !cancelled() && steps.check.outputs.should_run == 'true' && steps.agent.outcome == 'success' && steps.guard.outcome == 'success' && steps.guard.outputs.passed == 'true' && steps.finalize.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
+          PI_ADAPT_REVIEWER: ${{ vars.PI_ADAPT_REVIEWER || github.repository_owner }}
+          PR_URL: ${{ steps.pr.outputs.pr_url }}
+        run: node scripts/pi-adapt.mjs publish-features
+
       # Step 6B（可选）：准备并发送 SMTP 邮件通知（未配置 SMTP Secrets 时自动跳过）
       - name: Prepare notification email
         id: email
@@ -186,3 +238,29 @@ jobs:
           to: ${{ secrets.NOTIFY_EMAIL }}
           from: ${{ secrets.SMTP_USERNAME }}
           body: file://${{ steps.email.outputs.email_body_file }}
+
+      # 收尾与前面步骤成功无关：只上传白名单脱敏副本，原始日志 / agent 配置不得上传。
+      - name: Collect sanitized adaptation diagnostics
+        id: diagnostics
+        if: ${{ always() }}
+        timeout-minutes: 2
+        env:
+          PI_ADAPT_DIAGNOSTICS_DIR: ${{ runner.temp }}/pi-adapt-diagnostics
+          PI_ADAPT_STEP_OUTCOMES: ${{ toJSON(steps) }}
+          PI_ADAPT_PR_URL: ${{ steps.pr.outputs.pr_url }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+        run: node scripts/pi-adapt.mjs diagnostics
+
+      - name: Upload sanitized adaptation diagnostics
+        if: ${{ always() && steps.diagnostics.outcome == 'success' && steps.diagnostics.outputs.diagnostics_dir != '' }}
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-adapt-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.diagnostics.outputs.diagnostics_dir }}
+          retention-days: 14
+          if-no-files-found: error
