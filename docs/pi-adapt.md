@@ -1,8 +1,8 @@
 # pi 新版本自动适配指南
 
-仓库内置了一套基于 GitHub Actions 的自动适配工作流（`.github/workflows/pi-adapt.yml`），每天北京时间 **13:00 和 00:00** 定时检测 npm 上 `@earendil-works/pi-coding-agent` 是否有新版本，有更新时自动拉取增量 `CHANGELOG.md`、通过 pi CLI 直连 DeepSeek 官方平台分析与适配、跑完仓库门禁后提 PR 通知人工 Review；与插件职责相关、需要产品决策的 P2 新功能另提原生 **Type = Feature** 的 Issue，评论 @ 维护者审批，不自动实现。
+仓库内置了一套基于 GitHub Actions 的自动适配工作流（`.github/workflows/pi-adapt.yml`），每天北京时间 **13:17 和 01:17** 定时检测 npm 上 `@earendil-works/pi-coding-agent` 是否有新版本，有更新时自动拉取增量 `CHANGELOG.md`、通过 pi CLI 直连 DeepSeek 官方平台分析与适配、跑完仓库门禁后提 PR 通知人工 Review；与插件职责相关、需要产品决策的 P2 新功能另提原生 **Type = Feature** 的 Issue，评论 @ 维护者审批，不自动实现。
 
-定时表达式为 `0 5,16 * * *`（UTC 05:00 / 16:00），每天检查两次，安排在 DeepSeek 非高峰时段。GitHub Actions 定时触发可能延迟，实际模型调用与计费时段以请求发生时为准。
+定时表达式为 `17 5,17 * * *`（UTC 05:17 / 17:17），每天检查两次，避开 GitHub Actions 整点（`:00`）高峰并安排在 DeepSeek 非高峰时段。GitHub Actions 定时触发可能延迟，实际模型调用与计费时段以请求发生时为准。
 
 **核心原则**：
 - 以 `main` 分支 `package.json` 的 `devDependencies["@earendil-works/pi-coding-agent"]` 作为已适配版本基线；PR 合并后即自动记录。
@@ -16,7 +16,7 @@
 
 | 文件 | 作用 |
 | :--- | :--- |
-| `.github/workflows/pi-adapt.yml` | 定时（每天北京时间 13:00 / 00:00）与手动（`workflow_dispatch`）触发的工作流 |
+| `.github/workflows/pi-adapt.yml` | 定时（每天北京时间 13:17 / 01:17）与手动（`workflow_dispatch`）触发的工作流 |
 | `.github/prompts/pi-adapt.md` | AI 适配边界规范（P0/P1/P2 分级、插件职责、P2 JSON 候选、禁区、中文报告模板） |
 | `scripts/pi-adapt-core.mjs` + `.d.mts` | 纯函数核心（版本比较、增量 CHANGELOG 提取、防重决策、人工修改分支保护与 lease 参数、引擎选择、Prompt/PR 拼装） |
 | `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `check-boundaries` / `finalize` / `stamp-pr-body` / `publish-features` / `email` / `diagnostics`） |
