@@ -65,14 +65,14 @@ test("pi-adapt workflow: only wires DeepSeek credentials and reuses installed pi
 	assert.match(workflow, /PI_ADAPT_AGENT: deepseek/);
 });
 
-test("pi-adapt workflow: checks twice daily at 13:00 and 00:00 in Asia/Shanghai", () => {
+test("pi-adapt workflow: checks twice daily at 13:17 and 01:17 in Asia/Shanghai", () => {
 	const workflow = readFileSync(new URL("../../.github/workflows/pi-adapt.yml", import.meta.url), "utf8");
 	const schedules = [...workflow.matchAll(/- cron: "([^"]+)"/g)].map((match) => match[1]);
-	assert.deepEqual(schedules, ["0 5,16 * * *"]);
+	assert.deepEqual(schedules, ["17 5,17 * * *"]);
 	const beijingTime = new Intl.DateTimeFormat("en-GB", {
 		timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
 	});
-	assert.deepEqual([5, 16].map((hour) => beijingTime.format(new Date(Date.UTC(2026, 0, 1, hour)))), ["13:00", "00:00"]);
+	assert.deepEqual([5, 17].map((hour) => beijingTime.format(new Date(Date.UTC(2026, 0, 1, hour, 17)))), ["13:17", "01:17"]);
 });
 
 const SAMPLE_CHANGELOG = [
