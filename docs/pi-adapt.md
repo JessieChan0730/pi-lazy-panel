@@ -19,7 +19,9 @@
 | `.github/workflows/pi-adapt.yml` | 定时（每天北京时间 13:00 / 00:00）与手动（`workflow_dispatch`）触发的工作流 |
 | `.github/prompts/pi-adapt.md` | AI 适配边界规范（P0/P1/P2 分级、插件职责、P2 JSON 候选、禁区、中文报告模板） |
 | `scripts/pi-adapt-core.mjs` + `.d.mts` | 纯函数核心（版本比较、增量 CHANGELOG 提取、防重决策、人工修改分支保护与 lease 参数、引擎选择、Prompt/PR 拼装） |
-| `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `finalize` / `stamp-pr-body` / `publish-features` / `email` / `diagnostics`） |
+| `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `check-boundaries` / `finalize` / `stamp-pr-body` / `publish-features` / `email` / `diagnostics`） |
+| `scripts/pi-adapt-guard.mjs` + `.d.mts` | AI 改动硬边界（升级后基线快照、路径白名单与禁区、依赖与 lockfile 核对、测试删除与新增跳过 AST 检查） |
+| `test/scripts/pi-adapt-guard.test.ts` | AI 改动硬边界与越界阻断流程的离线回归测试 |
 | `scripts/pi-adapt-diagnostics.mjs` + `.d.mts` | 持久子进程日志、失败阶段记录、脱敏诊断快照与代码 diff |
 | `test/scripts/pi-adapt-diagnostics.test.ts` | 失败 / 超时 / 日志落盘 / 脱敏 / 附件收集的离线回归 |
 | `scripts/pi-adapt-features.mjs` + `.d.mts` | P2 候选校验、Issue 防重、原生 Feature 类型与审查评论发布 |
@@ -124,6 +126,7 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 | `agent.log` | AI stdout / stderr，执行时持续落盘，异常退出仍保留先前输出 |
 | `report.md` / `feature-proposals.json` | AI 已写出的报告及 P2 候选（未完成时可能缺失或不完整） |
 | `install.log` / `baseline-check.log` / `baseline-test.log` | 安装及升级后基线检查日志 |
+| `boundary-check.log` / `boundary-report.json` | AI 改动硬边界检查明细与结构化违规清单 |
 | `checks.log` / `failure.log` | 最终门禁结果与命令异常 |
 | `changes.patch` | 本轮启动前 HEAD 到当前代码的 diff，含未跟踪的普通文本文件；PR 提交后仍能保留本轮改动 |
 | `result.json` | 版本 / 模型、AI 退出码 / 信号 / 超时标记、阶段状态、PR 链接、实际包含文件和收集异常 |
@@ -133,10 +136,41 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 - 单个资料文件超过 **10 MiB** 时不复制，在结果与 Summary 中注明；二进制或凭据路径的未跟踪文件不纳入 patch。没有生成的文件不伪造；某项收集失败尽量保留其他资料。
 - Actions Summary 展示版本、模型、失败阶段、超时标记、已有 PR 链接和附件名称。附件以实际上传成功为准：checkout 未完成、runner 崩溃、强制终止、整个 job 超时或上传网络失败，都可能使附件无法保存。
 - AI 自身默认 20 分钟超时，子进程超时后终止其进程树，不响应时升级终止；AI 步骤设置 22 分钟上限。整个 job 仍是 35 分钟，附件收集 / 上传分别设置 2 / 3 分钟上限。
-- **AI 超时或异常退出仍停止后续自动提交 / PR / P2 Issue，不自动发布残缺成果**。仅下载诊断资料供人工接手；AI 正常结束但门禁失败仍保留原有 Draft PR 行为。脱敏可能改变 patch 内容，应用前必须人工检查。
-- 诊断阶段不增加失败邮件、自动重试或 AI 改动硬边界；无更新或因分支保护跳过的运行只产生小型结果附件，仍不调用 AI。
+- **AI 超时、异常退出或改动越界均停止后续自动提交 / PR / P2 Issue，不自动发布残缺或越界成果**。仅下载诊断资料供人工接手；AI 正常结束且边界检查通过、但门禁失败仍保留原有 Draft PR 行为。脱敏可能改变 patch 内容，应用前必须人工检查。
+- 诊断阶段不增加失败邮件或自动重试；无更新或因分支保护跳过的运行只产生小型结果附件，仍不调用 AI。
 
-## 六、人工修改分支保护
+## 六、AI 改动硬边界
+
+为防止 AI 通过修改规则、门禁、测试配置或依赖声明让有问题的适配“通过检查”，工作流在 `prepare` 完成 pi 依赖升级与 `npm install` 后、启动 AI 前保存基线快照（`baseline.json`，存于临时目录不进工作区）；AI 结束后**先执行 `check-boundaries` 检查改动边界，再运行门禁，最后才允许提交**（`finalize` 也会在加载门禁脚本前再次复核）。
+
+| 对象 | 规则 |
+| :--- | :--- |
+| `src/`（`.ts` / `.json`）与 `index.ts` | 允许适配修改（禁止删除 `index.ts`） |
+| `test/`（`.ts` / `.json`） | 允许补充和调整测试，但禁止删除已有测试文件、清空全部用例，或新增 `test.skip` / `test.todo` / `test.only` / `{ skip / todo / only }` / `t.skip()` 等逃避验证的行为 |
+| 普通功能文档 | 允许同步已有文档（`README.md`、`README.zh.md`、`docs/design.md`、`docs/keybindings*.md`、`docs/theme.md` 等），禁止删除或新建未允许文档；禁止修改 `docs/pi-adapt.md` / `docs/release.md` |
+| `.github/`、门禁脚本（`scripts/`）、Git hooks（`.husky/`） | 禁止修改 |
+| TypeScript、ESLint、测试与工具配置 | 禁止修改（`tsconfig*.json`、`eslint.config.*`、`commitlint.config.*`、`.editorconfig`、`.npmrc`、`.gitignore` 等） |
+| `CLAUDE.md`、`AGENTS.md` | 禁止修改，不能让 AI 改自己的约束 |
+| `package.json` | AI 阶段不得改变依赖、`scripts`、`peerDependencies` 等配置；两个 pi 包的升级由 `prepare` 完成 |
+| `package-lock.json` | 核对与允许的依赖声明和 `prepare` 基线一致，不能借适配引入新依赖 |
+
+同时核对：
+- `@earendil-works/pi-coding-agent` 在 `package.json` 与 `package-lock.json` 中均为指定目标版本。
+- `@earendil-works/pi-tui` 在 `package.json` 与 `package-lock.json` 中均为指定配套版本。
+- 不存在未经允许的新文件、越界路径、符号链接或 AI 自行执行 `git commit` / 切换分支改写历史。
+- 基于 TypeScript AST 对比基线与当前测试文件：已有平台跳过（如 Windows 专属测试）不会误报，但任何**新增**的跳过 / todo / only 都会被拦截。
+
+**越界后的处理（不自动回滚）**：
+- 绝不自动回滚越界文件后继续提交（剩余代码可能依赖这些修改）。
+- 直接列出违规文件与规则，输出到日志、Actions Summary 以及诊断附件中的 `boundary-check.log` / `boundary-report.json`。
+- 继续执行 `diagnostics` 上传完整脱敏诊断与 `changes.patch`（完整 diff）。
+- 停止后续门禁、提交、推送、PR 创建/更新及 P2 Feature Issue 发布，留给维护者人工判断。
+
+**已知限制**：
+- 机械边界检查能阻止改配置、改门禁、改依赖、删测试、新增跳过测试等行为，但无法完全判断断言是否被削弱或业务修改是否合理，这些仍需人工 Review。
+- 该检查不是 `bash` 工具的安全沙箱，主要防止 AI 误操作和越界修改。
+
+## 七、人工修改分支保护
 
 当你接手未合并的 `chore/adapt-pi` PR 并向该分支提交人工修改后，后续定时任务或手动 `force` 运行**不会重置并覆盖你的提交**：
 
@@ -153,7 +187,7 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
    - `git push` 显式传入 `--force-with-lease="refs/heads/chore/adapt-pi:${EXPECTED_REMOTE_SHA}"`（新分支时预期值为空，要求远端尚不存在该分支），同时推送前再次校验 PR 是否新增了 `manual-in-progress` 标签。
    - 若你在 AI 运行期间向 `chore/adapt-pi` 推送了新提交，推送会被远端原子拒绝，人工提交保持完好；AI 本轮产物仍通过诊断 Artifact 保留。
 
-## 七、异常与人工介入
+## 八、异常与人工介入
 
 - **AI 未能修完所有报错**：`finalize` 不会丢弃成果，而是自动把 PR 设为 **Draft PR**，并在 PR 正文里附上各项检查结果与失败日志折叠块，供人工接手在 `chore/adapt-pi` 分支上继续修复。
 - **pi 连续发布多个小版本**：已有未合并的 `chore/adapt-pi` PR 但新版本高于其目标版本时，仅当远端分支 SHA 仍等于上次自动发布 SHA 且未加 `manual-in-progress` 标签，下次定时任务才会基于最新 `main` 重置 `chore/adapt-pi`、提取完整区间的增量 CHANGELOG 并直接更新原 PR，不会刷屏开多个 PR；若分支已有人工提交则停止改写并在原 PR 留言提示。
@@ -162,4 +196,4 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 - **未配置 `DEEPSEEK_API_KEY`**：仅在需要适配时校验，未发现新版本仍零 AI 消耗退出；不会尝试旧供应商凭据。
 - **模型 ID 无效**：检查 `PI_ADAPT_MODEL`，仅接受上述官方模型 ID，不接受路由前缀、模糊名称或 thinking 后缀。
 - **DeepSeek 报 401 / 余额不足 / 限流**：检查官方平台 Key、余额和 API 服务状态。改用官方协议不代表可以消除网络或服务端故障；失败时仍停止流程，不提交残缺改动。
-- **执行权限**：pi 的 `bash` 工具不是 Codex 工作区沙箱。只在受控仓库的 GitHub runner 中运行；适配边界由 `.github/prompts/pi-adapt.md` 约束，最终仍需人工 Review。
+- **执行权限**：pi 的 `bash` 工具不是安全沙箱。只在受控仓库的 GitHub runner 中运行；适配边界由 `.github/prompts/pi-adapt.md` 提示约束与 `check-boundaries` 机械校验双重把关，但无法替代对断言质量与业务合理性的人工 Review。
