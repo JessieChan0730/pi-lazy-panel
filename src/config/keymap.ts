@@ -22,9 +22,9 @@ export const DEFAULT_KEYMAP: Keymap = {
 		"move-down": ["j", "down"],
 		"move-up": ["k", "up"],
 		search: "/",
-		// 面板切换参考 lazygit：h/l 前后切换，1/2/3 直接跳到对应编号的面板。
-		"focus-next": ["l", "tab"],
-		"focus-prev": "h",
+		// 面板切换参考 lazygit：h/← 与 l/→/Tab 前后切换，1/2/3 直接跳到对应编号的面板。
+		"focus-next": ["l", "right", "tab"],
+		"focus-prev": ["h", "left"],
 		"focus-sessions": "1",
 		"focus-tree": "2",
 		"focus-content": "3",
@@ -117,7 +117,7 @@ export function actionDescription(action: ActionId): string {
  * panel, `?` (every key is on the footer), `a` (the dialog
  * is already open) and `@` (the changelog) are switched off.
  *
- * 外层 scope 里在这里关掉的动作：对话框里 h/1/2/3/Tab 等不再切换面板（l 被对话框自己的
+ * 外层 scope 里在这里关掉的动作：对话框里 h/←/→/1/2/3/Tab 等不再切换面板（l 被对话框自己的
  * labeled 过滤遮住了），? 也不开帮助——footer 已经列全了它的键。
  */
 export const DISABLED_ACTIONS: Partial<Record<KeyScope, ActionId[]>> = {

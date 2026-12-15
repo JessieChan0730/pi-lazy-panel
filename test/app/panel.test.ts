@@ -309,9 +309,15 @@ test("h / l cycle focus, 1 / 2 / 3 jump, and pane titles carry the jump key", ()
 	assert.equal(panel.state.focus, "sessions");
 	panel.handleInput("l");
 	assert.equal(panel.state.focus, "tree");
-	panel.handleInput("\t"); // tab still works as a secondary "next"
+	panel.handleInput("\x1b[C"); // right arrow cycles next like l
 	assert.equal(panel.state.focus, "content");
-	panel.handleInput("l");
+	panel.handleInput("\t"); // tab still works as a secondary "next"
+	assert.equal(panel.state.focus, "sessions");
+	panel.handleInput("h");
+	assert.equal(panel.state.focus, "content");
+	panel.handleInput("\x1b[D"); // left arrow cycles prev like h
+	assert.equal(panel.state.focus, "tree");
+	panel.handleInput("\x1b[D");
 	assert.equal(panel.state.focus, "sessions");
 	panel.handleInput("h");
 	assert.equal(panel.state.focus, "content");
@@ -399,8 +405,8 @@ test("? opens the help overlay for the focused pane and ? / Esc close it", () =>
 	assert.ok(lines.some((l) => l.includes("Resume session")));
 	// 不同动作独立成项，别名仍共用一项；长列表中的全局项由纯数据断言验证。
 	const entries = buildHelpLines(DEFAULT_KEYMAP, "sessions").filter((line) => line.kind === "binding");
-	assert.ok(entries.some((line) => line.action === "focus-next" && line.keys === "l/Tab"));
-	assert.ok(entries.some((line) => line.action === "focus-prev" && line.keys === "h"));
+	assert.ok(entries.some((line) => line.action === "focus-next" && line.keys === "l/→/Tab"));
+	assert.ok(entries.some((line) => line.action === "focus-prev" && line.keys === "h/←"));
 	assert.equal(entries.filter((line) => line.action.startsWith("focus-")).length, 5);
 	assert.ok(lines.some((l) => l.includes("› Enter") && l.includes("Resume session")));
 	// keys other than close/move/execute are swallowed while help is open

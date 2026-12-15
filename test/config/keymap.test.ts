@@ -174,7 +174,9 @@ test("resolveKeys: pane bindings shadow global, multi-key sequences go through p
 	// global
 	assert.deepEqual(resolveKeys(bindings, "sessions", ["\t"]), { kind: "action", action: "focus-next", scope: "global" });
 	assert.deepEqual(resolveKeys(bindings, "sessions", ["l"]), { kind: "action", action: "focus-next", scope: "global" });
+	assert.deepEqual(resolveKeys(bindings, "sessions", ["\x1b[C"]), { kind: "action", action: "focus-next", scope: "global" });
 	assert.deepEqual(resolveKeys(bindings, "content", ["h"]), { kind: "action", action: "focus-prev", scope: "global" });
+	assert.deepEqual(resolveKeys(bindings, "content", ["\x1b[D"]), { kind: "action", action: "focus-prev", scope: "global" });
 	assert.deepEqual(resolveKeys(bindings, "content", ["2"]), { kind: "action", action: "focus-tree", scope: "global" });
 	assert.deepEqual(resolveKeys(bindings, "content", ["C"]), { kind: "action", action: "scope-current", scope: "global" });
 	assert.deepEqual(resolveKeys(bindings, "content", ["A"]), { kind: "action", action: "scope-all", scope: "global" });
@@ -252,8 +254,10 @@ test("tree dialog scope: its keys shadow the tree pane's and the global ones, ev
 	assert.equal(actionOf(resolveKeys(bindings, "tree-dialog", ["t"])), "tree-filter-no-tools");
 	assert.equal(actionOf(resolveKeys(bindings, "tree-dialog", ["T"])), "tree-toggle-label-time");
 	assert.equal(actionOf(resolveKeys(bindings, "tree-dialog", ["L"])), "tree-label");
-	// h and ? have no dialog binding: they fall through to global, where the panel switches them off
+	// h, left, right and ? have no dialog binding: they fall through to global, where the panel switches them off
 	assert.deepEqual(resolveKeys(bindings, "tree-dialog", ["h"]), { kind: "action", action: "focus-prev", scope: "global" });
+	assert.deepEqual(resolveKeys(bindings, "tree-dialog", ["\x1b[D"]), { kind: "action", action: "focus-prev", scope: "global" });
+	assert.deepEqual(resolveKeys(bindings, "tree-dialog", ["\x1b[C"]), { kind: "action", action: "focus-next", scope: "global" });
 	assert.deepEqual(resolveKeys(bindings, "tree-dialog", ["?"]), { kind: "action", action: "help", scope: "global" });
 	// shared keys come from the tree pane, / from global, gg still goes through pending
 	assert.deepEqual(resolveKeys(bindings, "tree-dialog", ["z"]), { kind: "action", action: "tree-fold", scope: "tree" });

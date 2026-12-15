@@ -109,8 +109,8 @@ Help uses a fixed 28-row popup (including borders), shrinking on smaller termina
 
 | Key | Config name | Action |
 | --- | --- | --- |
-| `l` / `Tab` | `focus-next` | Focus the next pane |
-| `h` | `focus-prev` | Focus the previous pane |
+| `l` / `→` / `Tab` | `focus-next` | Focus the next pane |
+| `h` / `←` | `focus-prev` | Focus the previous pane |
 | `1` `2` `3` | `focus-sessions` / `focus-tree` / `focus-content` | Focus SESSIONS / TREE / CONTENT directly |
 | `C` | `scope-current` | List scope: current folder |
 | `A` | `scope-all` | List scope: all |
@@ -217,7 +217,7 @@ The filter is synchronized in both directions: choosing `u` in the pane's `f` me
 
 ## Tree dialog (press `a` in the TREE pane)
 
-A large popup of the whole tree: a search row on top, rows in the middle (pi-style guide lines, a folded row shows `⊞` at the junction). Key hints live in the panel footer only (the box does not repeat them, so there is no `?` help inside the dialog). The dialog has its own cursor; on close the pane cursor moves onto it. Keys resolve `tree-dialog` scope first, then the tree pane's, then global, so `j` `k`, `gg` `G`, `Enter`, `y`, `L`, `T`, `z` and `/` are the pane's keys (and follow their rebindings), while the dialog's own keys are under `keymap."tree-dialog"`. Switching panes (`h` `Tab` `1`..`3`), list scope (`C` `A`), `n` `N`, `?`, `@` and quitting the panel (`Ctrl+c`) all do nothing here.
+A large popup of the whole tree: a search row on top, rows in the middle (pi-style guide lines, a folded row shows `⊞` at the junction). Key hints live in the panel footer only (the box does not repeat them, so there is no `?` help inside the dialog). The dialog has its own cursor; on close the pane cursor moves onto it. Keys resolve `tree-dialog` scope first, then the tree pane's, then global, so `j` `k`, `gg` `G`, `Enter`, `y`, `L`, `T`, `z` and `/` are the pane's keys (and follow their rebindings), while the dialog's own keys are under `keymap."tree-dialog"`. Switching panes (`h` `←` `→` `Tab` `1`..`3`), list scope (`C` `A`), `n` `N`, `?`, `@` and quitting the panel (`Ctrl+c`) all do nothing here.
 
 In the table below the parenthesis after "Config name" marks which scope it belongs to (change these keys under that scope): the filter keys and the close key are in `tree-dialog`, while move / restore / copy / label / fold follow `tree` and search follows `global`.
 
