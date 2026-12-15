@@ -18,12 +18,13 @@
 | :--- | :--- |
 | `.github/workflows/pi-adapt.yml` | 定时（每天北京时间 13:00 / 00:00）与手动（`workflow_dispatch`）触发的工作流 |
 | `.github/prompts/pi-adapt.md` | AI 适配边界规范（P0/P1/P2 分级、插件职责、P2 JSON 候选、禁区、中文报告模板） |
-| `scripts/pi-adapt-core.mjs` + `.d.mts` | 纯函数核心（版本比较、增量 CHANGELOG 提取、防重决策、引擎选择、Prompt/PR 拼装） |
-| `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `finalize` / `publish-features` / `email` / `diagnostics`） |
+| `scripts/pi-adapt-core.mjs` + `.d.mts` | 纯函数核心（版本比较、增量 CHANGELOG 提取、防重决策、人工修改分支保护与 lease 参数、引擎选择、Prompt/PR 拼装） |
+| `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `finalize` / `stamp-pr-body` / `publish-features` / `email` / `diagnostics`） |
 | `scripts/pi-adapt-diagnostics.mjs` + `.d.mts` | 持久子进程日志、失败阶段记录、脱敏诊断快照与代码 diff |
 | `test/scripts/pi-adapt-diagnostics.test.ts` | 失败 / 超时 / 日志落盘 / 脱敏 / 附件收集的离线回归 |
 | `scripts/pi-adapt-features.mjs` + `.d.mts` | P2 候选校验、Issue 防重、原生 Feature 类型与审查评论发布 |
 | `test/scripts/pi-adapt-features.test.ts` | P2 校验、GitHub 发布与重跑恢复的离线测试 |
+| `test/scripts/pi-adapt-protection.test.ts` | 人工修改分支保护、SHA 比对、`manual-in-progress` 暂停、PR 提示防重与 `--force-with-lease` 回归 |
 | `test/scripts/pi-adapt.test.ts` | 纯函数核心单元测试（随 `npm test` 一起执行） |
 
 调整 AI 的适配边界或报告格式时，只需修改 `.github/prompts/pi-adapt.md`，不需要改脚本。
@@ -88,7 +89,7 @@
 
 将代码合并到 `main` 后，在仓库 **`Actions` → `Pi Auto Adapt` → `Run workflow`** 可按需传入两个参数（供应商固定为 DeepSeek）：
 - `target_version`：留空查 npm `latest`，或手动指定某个版本号（如 `1.7.0`）
-- `force`：勾选后忽略「版本已是最新」和「已有 PR 覆盖」防重检查，适合首次联调或重跑
+- `force`：勾选后忽略「版本已是最新」和「已有 PR 覆盖」防重检查，适合首次联调或重跑；**不会绕过人工修改分支保护**
 
 ### 2. 本地只读验证检查逻辑
 
@@ -133,12 +134,29 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 - Actions Summary 展示版本、模型、失败阶段、超时标记、已有 PR 链接和附件名称。附件以实际上传成功为准：checkout 未完成、runner 崩溃、强制终止、整个 job 超时或上传网络失败，都可能使附件无法保存。
 - AI 自身默认 20 分钟超时，子进程超时后终止其进程树，不响应时升级终止；AI 步骤设置 22 分钟上限。整个 job 仍是 35 分钟，附件收集 / 上传分别设置 2 / 3 分钟上限。
 - **AI 超时或异常退出仍停止后续自动提交 / PR / P2 Issue，不自动发布残缺成果**。仅下载诊断资料供人工接手；AI 正常结束但门禁失败仍保留原有 Draft PR 行为。脱敏可能改变 patch 内容，应用前必须人工检查。
-- 不增加失败邮件、自动重试、人工分支保护或 AI 改动硬边界；本次仅改进诊断保留。无更新的跳过运行只产生小型结果附件，仍不调用 AI。
+- 诊断阶段不增加失败邮件、自动重试或 AI 改动硬边界；无更新或因分支保护跳过的运行只产生小型结果附件，仍不调用 AI。
 
-## 六、异常与人工介入
+## 六、人工修改分支保护
+
+当你接手未合并的 `chore/adapt-pi` PR 并向该分支提交人工修改后，后续定时任务或手动 `force` 运行**不会重置并覆盖你的提交**：
+
+1. **发布 SHA 记录**：每次工作流 `git push` 成功后，才将本次自动发布的 40 位 commit SHA 写入 PR 正文隐藏标记 `<!-- pi-adapt-commit: <sha> -->`（紧跟 `<!-- pi-adapt-target: X.Y.Z -->`）。
+2. **更新前比对**：下一次准备更新已有 PR 时，`check` 通过 `git ls-remote` 获取远端 `chore/adapt-pi` 当前 SHA 并与 PR 正文里的上次自动发布 SHA 比对；仅当两者一致（且 PR head SHA 一致）时才允许自动重置与更新。不只依赖提交作者，避免个人 PAT 或修改机器人提交导致误判。
+3. **人工暂停标签与保守策略**：
+   - 给 PR 添加 **`manual-in-progress`** 标签即可明确暂停自动更新。
+   - 旧 PR 缺少 `<!-- pi-adapt-commit: ... -->` 标记、标记被手动删除、或 PR 不在 `chore/adapt-pi` 上时，一律采取保守策略，拒绝覆盖。
+4. **发现人工修改时的行为**：
+   - 不重置分支、不启动 AI、不推送。
+   - 在原 PR 留一次提示评论（含隐藏标记 `<!-- pi-adapt-protected-notice: X.Y.Z -->`），按目标版本防重，避免每天重复评论。
+   - `force` 仅绕过版本防重，**不绕过**上述任何一项保护。
+5. **运行期间防竞争（lease）**：
+   - `git push` 显式传入 `--force-with-lease="refs/heads/chore/adapt-pi:${EXPECTED_REMOTE_SHA}"`（新分支时预期值为空，要求远端尚不存在该分支），同时推送前再次校验 PR 是否新增了 `manual-in-progress` 标签。
+   - 若你在 AI 运行期间向 `chore/adapt-pi` 推送了新提交，推送会被远端原子拒绝，人工提交保持完好；AI 本轮产物仍通过诊断 Artifact 保留。
+
+## 七、异常与人工介入
 
 - **AI 未能修完所有报错**：`finalize` 不会丢弃成果，而是自动把 PR 设为 **Draft PR**，并在 PR 正文里附上各项检查结果与失败日志折叠块，供人工接手在 `chore/adapt-pi` 分支上继续修复。
-- **pi 连续发布多个小版本**：已有未合并的 `chore/adapt-pi` PR 但新版本高于其目标版本时，下次定时任务会基于最新 `main` 重置 `chore/adapt-pi`、提取完整区间的增量 CHANGELOG 并直接更新原 PR，不会刷屏开多个 PR。
+- **pi 连续发布多个小版本**：已有未合并的 `chore/adapt-pi` PR 但新版本高于其目标版本时，仅当远端分支 SHA 仍等于上次自动发布 SHA 且未加 `manual-in-progress` 标签，下次定时任务才会基于最新 `main` 重置 `chore/adapt-pi`、提取完整区间的增量 CHANGELOG 并直接更新原 PR，不会刷屏开多个 PR；若分支已有人工提交则停止改写并在原 PR 留言提示。
 - **P2 发布失败**：不会阻止已经完成的适配 PR，但会让 workflow 报错；检查 Issues 权限、Feature 类型与候选格式。新建成功但评论失败时重跑可补评论而不重复建 Issue；由于版本防重仍存在，联调重试需要勾选 `force`。没有未解决的候选时不会读写 GitHub Issue API（prepare 的只读快照除外）。
 - **AI 凭据失效或 CLI 崩溃**：`run-agent` 步骤直接失败报错，不会提交残缺改动；检查本次运行的诊断 Artifact，其中可能保留部分日志、报告和 diff。
 - **未配置 `DEEPSEEK_API_KEY`**：仅在需要适配时校验，未发现新版本仍零 AI 消耗退出；不会尝试旧供应商凭据。
