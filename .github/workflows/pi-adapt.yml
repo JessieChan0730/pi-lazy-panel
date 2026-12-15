@@ -76,6 +76,7 @@ jobs:
       # Step 3：复用 prepare 安装的 pi CLI，直连 DeepSeek 官方 Chat Completions
       - name: Run DeepSeek coding agent
         id: agent
+        timeout-minutes: 22
         if: steps.check.outputs.should_run == 'true'
         env:
           PI_ADAPT_AGENT: deepseek
@@ -199,3 +200,29 @@ jobs:
           to: ${{ secrets.NOTIFY_EMAIL }}
           from: ${{ secrets.SMTP_USERNAME }}
           body: file://${{ steps.email.outputs.email_body_file }}
+
+      # 收尾与前面步骤成功无关：只上传白名单脱敏副本，原始日志 / agent 配置不得上传。
+      - name: Collect sanitized adaptation diagnostics
+        id: diagnostics
+        if: ${{ always() }}
+        timeout-minutes: 2
+        env:
+          PI_ADAPT_DIAGNOSTICS_DIR: ${{ runner.temp }}/pi-adapt-diagnostics
+          PI_ADAPT_STEP_OUTCOMES: ${{ toJSON(steps) }}
+          PI_ADAPT_PR_URL: ${{ steps.pr.outputs.pr_url }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          GH_TOKEN: ${{ secrets.PI_ADAPT_GH_TOKEN || github.token }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          NOTIFY_EMAIL: ${{ secrets.NOTIFY_EMAIL }}
+        run: node scripts/pi-adapt.mjs diagnostics
+
+      - name: Upload sanitized adaptation diagnostics
+        if: ${{ always() && steps.diagnostics.outcome == 'success' && steps.diagnostics.outputs.diagnostics_dir != '' }}
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: pi-adapt-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.diagnostics.outputs.diagnostics_dir }}
+          retention-days: 14
+          if-no-files-found: error

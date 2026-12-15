@@ -10,12 +10,13 @@
  *   node scripts/pi-adapt.mjs finalize
  *   node scripts/pi-adapt.mjs email <pr-url>
  *   node scripts/pi-adapt.mjs publish-features
+ *   node scripts/pi-adapt.mjs diagnostics
  *
  * 状态与临时文件默认落在 `os.tmpdir()/pi-adapt`（可通过 `PI_ADAPT_WORKDIR` 覆盖），
  * 不污染 git 工作区。检测到 `GITHUB_OUTPUT` 时自动写入步骤输出。
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -41,6 +42,7 @@ import {
 	selectAgent,
 } from "./pi-adapt-core.mjs";
 import { githubClient, listFeatureIssues, parseFeatureProposals, publishFeatureIssues } from "./pi-adapt-features.mjs";
+import { collectDiagnostics, recordDiagnosticStage, runDiagnosticCommand } from "./pi-adapt-diagnostics.mjs";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const PACKAGE_JSON_PATH = join(ROOT, "package.json");
@@ -142,46 +144,9 @@ async function fetchOpenPulls(repo, token) {
 	return response.json();
 }
 
-/** 执行子进程并收集 stdout + stderr（可选流式透传到当前终端）。 */
-function runCommand(command, args, { input, stream = false, timeoutMs = 0, shell = false, env = process.env } = {}) {
-	return new Promise((resolve) => {
-		const child = spawn(command, args, {
-			cwd: ROOT,
-			env,
-			stdio: ["pipe", "pipe", "pipe"],
-			windowsHide: true,
-			shell,
-		});
-		let output = "";
-		let timedOut = false;
-		let timer;
-		if (timeoutMs > 0) {
-			timer = setTimeout(() => {
-				timedOut = true;
-				child.kill("SIGTERM");
-			}, timeoutMs);
-		}
-
-		child.stdout.on("data", (chunk) => {
-			const text = chunk.toString("utf8");
-			output += text;
-			if (stream) process.stdout.write(text);
-		});
-		child.stderr.on("data", (chunk) => {
-			const text = chunk.toString("utf8");
-			output += text;
-			if (stream) process.stderr.write(text);
-		});
-		child.on("error", (error) => {
-			if (timer) clearTimeout(timer);
-			resolve({ ok: false, code: 1, timedOut, output: `${output}${error.message}\n` });
-		});
-		child.on("close", (code) => {
-			if (timer) clearTimeout(timer);
-			resolve({ ok: code === 0 && !timedOut, code: code ?? 1, timedOut, output });
-		});
-		child.stdin.end(input ?? "");
-	});
+/** 临时日志持续落盘，附件阶段才生成脱敏副本；原始日志不进入工作区或 Artifact。 */
+function runCommand(command, args, options = {}) {
+	return runDiagnosticCommand(command, args, { ...options, cwd: ROOT });
 }
 
 function parseBool(value) {
@@ -290,6 +255,7 @@ async function cmdCheck(args) {
 	}
 
 	const state = {
+		baseHead: runGit(["rev-parse", "HEAD"])[0],
 		repo,
 		shouldRun: decision.shouldRun,
 		reason: decision.reason,
@@ -341,6 +307,7 @@ async function cmdPrepare(args) {
 	const installRes = await runCommand(npmCmd, ["install"], {
 		stream: true,
 		shell: process.platform === "win32",
+		logPath: join(workdir(), "install.log"),
 	});
 	if (!installRes.ok) {
 		throw new Error(`npm install 失败（退出码 ${installRes.code}）`);
@@ -353,11 +320,15 @@ async function cmdPrepare(args) {
 
 	// 跑基线 tsc 与单元测试（失败属于预期信号，直接收集给 AI）
 	console.log("[pi-adapt:prepare] 运行基线 tsc --noEmit...");
-	const baselineCheck = await runCommand(process.execPath, [require.resolve("typescript/bin/tsc"), "--noEmit"]);
+	const baselineCheck = await runCommand(process.execPath, [require.resolve("typescript/bin/tsc"), "--noEmit"], {
+		logPath: join(workdir(), "baseline-check.log"),
+	});
 	console.log(`[pi-adapt:prepare] 基线 typecheck: ${baselineCheck.ok ? "通过" : "存在报错"}`);
 
 	console.log("[pi-adapt:prepare] 运行基线 npm test...");
-	const baselineTest = await runCommand(process.execPath, ["--import", "tsx", "--test", "--test-reporter=dot", "test/**/*.test.ts"]);
+	const baselineTest = await runCommand(process.execPath, ["--import", "tsx", "--test", "--test-reporter=dot", "test/**/*.test.ts"], {
+		logPath: join(workdir(), "baseline-test.log"),
+	});
 	console.log(`[pi-adapt:prepare] 基线 test: ${baselineTest.ok ? "通过" : "存在报错"}`);
 
 	// 拼装 Prompt 并写入临时目录（不污染 git 工作区）
@@ -433,15 +404,17 @@ async function cmdRunAgent() {
 	rmSync(agentDir, { recursive: true, force: true });
 	mkdirSync(agentDir, { recursive: true });
 
+	saveState({ ...state, agent, model });
 	console.log(`[pi-adapt:run-agent] 启动 ${agent}${model ? ` (model: ${model})` : ""}，超时 ${(timeoutMs / 60000).toFixed(0)} 分钟...`);
 	const result = await runCommand(process.execPath, args, {
 		input: prompt,
 		env: { ...buildAgentEnv(agent, process.env), PI_CODING_AGENT_DIR: agentDir },
 		stream: true,
 		timeoutMs,
+		logPath: join(workdir(), "agent.log"),
 	});
 
-	saveState({ ...state, agent, model, agentExitCode: result.code });
+	saveState({ ...state, agent, model, agentExitCode: result.code, agentTimedOut: result.timedOut, agentSignal: result.signal });
 	writeGithubOutputs({ agent, model });
 
 	if (result.timedOut) {
@@ -482,6 +455,11 @@ async function cmdFinalize() {
 		files: classified.codeFiles,
 		skip: ["commit messages"],
 	});
+
+	writeFileSync(join(workdir(), "checks.log"), results.map((item) =>
+		`── ${item.name}: ${item.ok ? "passed" : "failed"} (${item.ms}ms) ──\n${item.output}\n`,
+	).join("\n"), "utf8");
+	recordDiagnosticStage(workdir(), "checks", checksPassed ? "success" : "failure");
 
 	for (const r of results.filter((item) => !item.ok)) {
 		console.log(`\n── ${r.name} ${"─".repeat(Math.max(0, 60 - r.name.length))}\n${r.output.trim()}`);
@@ -622,6 +600,18 @@ async function cmdPublishFeatures() {
 	}
 }
 
+/** 收尾仅生成脱敏附件，不执行 AI、门禁、提交或 GitHub 写入。 */
+function cmdDiagnostics() {
+	const collected = collectDiagnostics({
+		workdir: workdir(),
+		outputDir: process.env.PI_ADAPT_DIAGNOSTICS_DIR || join(tmpdir(), "pi-adapt-diagnostics"),
+		cwd: ROOT,
+	});
+	writeGithubOutputs({ diagnostics_dir: collected.outputDir });
+	if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, collected.summary, "utf8");
+	console.log(`[pi-adapt:diagnostics] 已生成脱敏附件：${collected.outputDir}`);
+}
+
 async function main() {
 	const [command, ...rest] = process.argv.slice(2);
 	switch (command) {
@@ -643,14 +633,33 @@ async function main() {
 		case "publish-features":
 			await cmdPublishFeatures();
 			return;
+		case "diagnostics":
+			cmdDiagnostics();
+			return;
 		default:
-			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | email | publish-features`);
+			throw new Error(`未知子命令 "${command ?? ""}"。可用子命令：check | prepare | run-agent | finalize | email | publish-features | diagnostics`);
 	}
 }
 
+const stage = process.argv[2] || "unknown";
 try {
+	if (stage === "check") {
+		// 新一轮检查清理固定临时资料，避免无更新或早期失败时误上传旧轮次结果。
+		for (const file of ["state.json", "run-status.json", "prompt.md", "agent.log", "report.md", "feature-proposals.json", "install.log", "baseline-check.log", "baseline-test.log", "checks.log", "failure.log"]) {
+			rmSync(join(workdir(), file), { force: true });
+		}
+	}
+	if (stage !== "diagnostics") recordDiagnosticStage(workdir(), stage, "in_progress");
 	await main();
+	if (stage !== "diagnostics") recordDiagnosticStage(workdir(), stage, "success");
 } catch (error) {
-	console.error(`::error::${error instanceof Error ? error.message : String(error)}`);
+	const message = error instanceof Error ? error.message : String(error);
+	try {
+		if (stage !== "diagnostics") {
+			recordDiagnosticStage(workdir(), stage, "failure", { error: message });
+			appendFileSync(join(workdir(), "failure.log"), `[${stage}] ${message}\n`, "utf8");
+		}
+	} catch { /* 诊断落盘失败不能掩盖原始异常。 */ }
+	console.error(`::error::${message}`);
 	process.exitCode = 1;
 }
