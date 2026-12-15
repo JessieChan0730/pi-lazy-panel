@@ -8,6 +8,7 @@ import { alertDialogSpec, cannotDeleteActiveTitle } from "../widgets/alert-dialo
 import { confirmDialogSpec, deleteSessionsTitle, deleteSessionTitle } from "../widgets/confirm-dialog.ts";
 import { sessionSubject } from "../widgets/dialog-subject.ts";
 import type { FlowHost } from "./host.ts";
+import { confirmCurrentDeletion, isSessionRunning, refuseRunningDeletion } from "./session-deletion.ts";
 
 /** Selected rows take precedence over the cursor, just like batch deletion. */
 function targetsFor(host: FlowHost): string[] {
@@ -122,8 +123,8 @@ export async function restoreArchivedSessions(host: FlowHost, rows: readonly Ses
 }
 
 /**
- * d / D in the archive dialog: confirm, then delete the files for good. The
- * session pi has open is skipped (a single d on it only shows the warning).
+ * d / D in the archive dialog: confirm, then delete the files for good.
+ * Multiple targets skip current / running sessions; a sole idle current target needs force consent.
  */
 export function confirmDeleteArchivedSessions(host: FlowHost, rows: readonly SessionRow[]): void {
 	if (host.isDisposed() || host.state.sessionStateBusy || !rows.length) return;
@@ -131,10 +132,13 @@ export function confirmDeleteArchivedSessions(host: FlowHost, rows: readonly Ses
 		host.setStatus(t("status.deleteUnavailable"));
 		return;
 	}
-	const targets = rows.filter((row) => !sameSessionFile(row.file, host.currentSessionFile));
+	if (rows.length === 1 && confirmCurrentDeletion(host, rows[0]!)) return;
+	const targets = rows.filter((row) => !sameSessionFile(row.file, host.currentSessionFile) && !isSessionRunning(host, row.file));
 	if (targets.length === 0) {
 		const active = rows.find((row) => sameSessionFile(row.file, host.currentSessionFile));
-		openCannotDeleteAlert(host, active);
+		const running = rows.find((row) => isSessionRunning(host, row.file));
+		if (running) refuseRunningDeletion(host, running);
+		else openCannotDeleteAlert(host, active);
 		return;
 	}
 	const skipped = rows.length - targets.length;
@@ -142,8 +146,8 @@ export function confirmDeleteArchivedSessions(host: FlowHost, rows: readonly Ses
 		"confirm",
 		confirmDialogSpec({
 			title: targets.length === 1 && rows.length === 1 ? deleteSessionTitle() : deleteSessionsTitle(targets.length),
-			// 数量已经在标题里；只提示“当前会话被跳过”。
-			...(skipped ? { subject: t("confirm.deleteSkipped") } : targets.length === 1 ? { subject: sessionSubject(targets[0]!) } : {}),
+			// 数量已经在标题里；只提示受保护的会话被跳过。
+			...(skipped ? { subject: t("confirm.deleteProtectedSkipped") } : targets.length === 1 ? { subject: sessionSubject(targets[0]!) } : {}),
 			onConfirm: () => void deleteArchivedSessions(host, targets),
 			onCancel: () => host.closeDialogs(),
 		}),
@@ -179,6 +183,7 @@ async function deleteArchivedSessions(host: FlowHost, targets: readonly SessionR
 		for (const row of targets) {
 			if (host.isDisposed()) break;
 			try {
+				if (isSessionRunning(host, row.file)) throw new Error(t("alert.cannotDeleteRunning"));
 				methods.push(await remove(row.file));
 				deleted++;
 				removed.push(row.file);

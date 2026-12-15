@@ -2911,6 +2911,66 @@ function dialogAt(lines: string[], title: string): { top: number; title: string;
 	return { top, title: lines[top]!, body };
 }
 
+test("d on an idle current session offers force deletion, defaults to keeping it and closes after replacement", async () => {
+	const forced: string[] = [];
+	const h = makeSessionActionPanel({ currentSessionFile: row(1, "/a").file, data: { isAgentIdle: () => true }, actions: {
+		deleteCurrentSession: async (file) => {
+			forced.push(file);
+			return "switched";
+		},
+	} });
+	await h.panel.load();
+	for (const key of ["\r", "n", "\x1b"]) {
+		h.panel.handleInput("d");
+		assert.match(h.text().join("\n"), /Force-delete the current session/);
+		assert.match(h.text().join("\n"), /Force-delete and start a blank session/);
+		h.panel.handleInput(key);
+		await flush();
+		assert.deepEqual(forced, []);
+		assert.deepEqual(h.deletes, []);
+		assert.equal(h.closed(), false);
+	}
+	h.panel.handleInput("d");
+	h.panel.handleInput("y");
+	await flush();
+	assert.deepEqual(forced, [row(1, "/a").file]);
+	assert.deepEqual(h.deletes, []);
+	assert.equal(h.closed(), true);
+	assert.deepEqual(h.hidden, [true]);
+});
+
+test("d refuses a running current session and rechecks before force deletion; replacement cancellation stays in the panel", async () => {
+	let idle = false;
+	let forced = 0;
+	const h = makeSessionActionPanel({ currentSessionFile: row(1, "/a").file, data: { isAgentIdle: () => idle }, actions: {
+		deleteCurrentSession: async () => {
+			forced++;
+			throw new Error("new session cancelled");
+		},
+	} });
+	await h.panel.load();
+	h.panel.handleInput("d");
+	assert.match(h.text().join("\n"), /Can't delete a running session/);
+	h.panel.handleInput("\x1b");
+	idle = true;
+	h.panel.handleInput("d");
+	idle = false;
+	h.panel.handleInput("y");
+	await flush();
+	assert.match(h.text().join("\n"), /Can't delete a running session/);
+	assert.equal(forced, 0);
+	h.panel.handleInput("\x1b");
+	idle = true;
+	h.panel.handleInput("d");
+	h.panel.handleInput("y");
+	await flush();
+	assert.equal(forced, 1);
+	assert.equal(h.closed(), false);
+	assert.match(h.footer(), /new session cancelled/);
+	assert.deepEqual(h.hidden, [true, false]);
+	h.panel.dispose();
+});
+
 test("Enter into another running session asks in the usual two-entry confirmation; cancelling keeps the panel and response intact", async () => {
 	const resumed: string[] = [];
 	const h = makeSessionActionPanel({

@@ -34,6 +34,7 @@ import { renameDialogHints, renameDialogTitle } from "../widgets/rename-dialog.t
 import { forgetDeletedSessions } from "./archive-flows.ts";
 import type { FlowHost } from "./host.ts";
 import { confirmSessionSwitch } from "./session-switch.ts";
+import { confirmCurrentDeletion, isSessionRunning, refuseRunningDeletion } from "./session-deletion.ts";
 
 /** Session `o` forks: its file, title-bar subject and the user messages to pick from. */
 interface ForkTarget {
@@ -56,10 +57,7 @@ export async function resumeSession(host: FlowHost): Promise<void> {
 	await enter();
 }
 
-/**
- * d: ask before deleting the session under the cursor. The session pi has
- * open is refused up front, like pi's /resume (no dialog, just the message).
- */
+/** d: refuse running targets; an idle current session needs explicit force confirmation. */
 export function confirmDeleteSession(host: FlowHost): void {
 	if (host.state.selectedSessionFiles.size > 0) {
 		confirmDeleteSelected(host);
@@ -71,11 +69,7 @@ export function confirmDeleteSession(host: FlowHost): void {
 		host.setStatus(t("status.deleteUnavailable"));
 		return;
 	}
-	// 和 pi 内置 /resume 一样：当前打开的会话不能删；这里弹一个警告框告诉用户为什么。
-	if (sameSessionFile(row.file, host.currentSessionFile)) {
-		openCannotDeleteAlert(host, row);
-		return;
-	}
+	if (confirmCurrentDeletion(host, row)) return;
 	host.openMenu(
 		"confirm",
 		confirmDialogSpec({
@@ -88,11 +82,10 @@ export function confirmDeleteSession(host: FlowHost): void {
 }
 
 /**
- * d with a multi-selection: one confirmation for all selected sessions. The
- * session pi has open is left out (like a single d refuses it); when that
- * leaves nothing the footer says so without asking.
+ * d with multiple selected sessions: one confirmation, skipping current / running targets.
+ * A single selected current session uses the same explicit force confirmation as plain d.
  *
- * 批量删除：列表顺序排好，跳过 pi 当前打开的会话，确认框标题带数量。
+ * 批量删除：列表顺序排好，跳过当前 / 运行中的会话，确认框标题带数量。
  */
 function confirmDeleteSelected(host: FlowHost): void {
 	if (!host.actions?.deleteSession) {
@@ -100,11 +93,14 @@ function confirmDeleteSelected(host: FlowHost): void {
 		return;
 	}
 	const rows = host.sessionRows().filter((r) => host.state.selectedSessionFiles.has(r.file));
-	const targets = rows.filter((r) => !sameSessionFile(r.file, host.currentSessionFile));
+	if (rows.length === 1 && confirmCurrentDeletion(host, rows[0]!)) return;
+	const targets = rows.filter((r) => !sameSessionFile(r.file, host.currentSessionFile) && !isSessionRunning(host, r.file));
 	if (targets.length === 0) {
-		// 选中的全是（其实只可能有一个）当前打开的会话：弹警告框，什么都不删。
+		// 所有目标都受保护：弹警告框，什么都不删。
 		const active = rows.find((r) => sameSessionFile(r.file, host.currentSessionFile));
-		openCannotDeleteAlert(host, active);
+		const running = rows.find((r) => isSessionRunning(host, r.file));
+		if (running) refuseRunningDeletion(host, running);
+		else openCannotDeleteAlert(host, active);
 		return;
 	}
 	const skipped = rows.length - targets.length;
@@ -114,8 +110,8 @@ function confirmDeleteSelected(host: FlowHost): void {
 		"confirm",
 		confirmDialogSpec({
 			title: deleteSessionsTitle(targets.length),
-			// 数量已经在标题里；只提示“当前会话被跳过”。拼接多个标题只会被截断。
-			...(skipped ? { subject: t("confirm.deleteSkipped") } : {}),
+			// 数量已经在标题里；只提示受保护的会话被跳过。拼接多个标题只会被截断。
+			...(skipped ? { subject: t("confirm.deleteProtectedSkipped") } : {}),
 			onConfirm: () => void deleteSelected(host, targets),
 			onCancel: () => host.closeDialogs(),
 		}),
@@ -140,6 +136,7 @@ function openCannotDeleteAlert(host: FlowHost, row: SessionRow | undefined): voi
 
 /** Yes in the confirmation: remove the file, then re-list with the cursor clamped (TREE / CONTENT follow). */
 async function deleteSession(host: FlowHost, row: SessionRow): Promise<void> {
+	if (host.isDisposed() || refuseRunningDeletion(host, row)) return;
 	host.closeDialogs();
 	const remove = host.actions?.deleteSession;
 	if (!remove) return;
@@ -174,6 +171,7 @@ async function deleteSelected(host: FlowHost, targets: SessionRow[]): Promise<vo
 	const removed: string[] = [];
 	for (const row of targets) {
 		try {
+			if (isSessionRunning(host, row.file)) throw new Error(t("alert.cannotDeleteRunning"));
 			await remove(row.file);
 			deleted++;
 			host.state.selectedSessionFiles.delete(row.file);

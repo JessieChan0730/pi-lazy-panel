@@ -113,6 +113,46 @@ export async function deleteSession(ctx: SessionContext, sessionFile: string, op
 	}
 }
 
+/** Context required to leave an idle current session before deleting its file. */
+export type DeleteCurrentContext = Pick<ExtensionCommandContext, "sessionManager" | "isIdle" | "newSession">;
+
+export interface DeleteCurrentOptions extends DeleteOptions {
+	/** Recheck cross-process activity before replacement and before file removal. */
+	isRunning?: () => boolean;
+	/** File deletion succeeded: clean up metadata without using the outgoing ctx. */
+	onDeleted?: () => Promise<string | undefined>;
+}
+
+/**
+ * Force-delete an idle current session after explicit confirmation.
+ * 先新建空白会话，等旧 runtime 完全退出后才删文件，避免旧会话后续写入把文件重新生成。
+ * 切换后的错误只能通知新 ctx；旧面板已经销毁，绝不能再调用旧 ctx。
+ */
+export async function deleteCurrentSession(ctx: DeleteCurrentContext, file: string, options: DeleteCurrentOptions = {}): Promise<EnterOutcome> {
+	if (!isCurrentSession(ctx, file)) throw new Error(CURRENT_SESSION_DELETE_ERROR);
+	if (!ctx.isIdle() || options.isRunning?.()) throw new Error(t("alert.cannotDeleteRunning"));
+	if (!existsSync(file)) throw new Error(`session file not found: ${file}`);
+	const result = await ctx.newSession({
+		withSession: async (next) => {
+			try {
+				if (options.isRunning?.()) throw new Error(t("alert.cannotDeleteRunning"));
+				const method = await deleteSession(next, file, options);
+				let warning: string | undefined;
+				try {
+					warning = await options.onDeleted?.();
+				} catch (err) {
+					warning = t("status.sessionStateCleanupFailed", { error: (err as Error).message });
+				}
+				next.ui.notify([method === "trash" ? t("status.movedToTrash") : t("status.deleted"), warning].filter(Boolean).join(" — "), warning ? "warning" : "info");
+			} catch (err) {
+				next.ui.notify(t("status.deleteCurrentFailed", { error: (err as Error).message }), "error");
+			}
+		},
+	});
+	if (result.cancelled) throw new Error("new session cancelled by pi or an extension");
+	return "switched";
+}
+
 /** First line of what `trash` complained about, for the error when `unlink` fails too. */
 function trashErrorHint(result: ReturnType<typeof spawnSync>): string | undefined {
 	const parts: string[] = [];
