@@ -19,7 +19,9 @@
 | `.github/workflows/pi-adapt.yml` | 定时（每天北京时间 13:00 / 00:00）与手动（`workflow_dispatch`）触发的工作流 |
 | `.github/prompts/pi-adapt.md` | AI 适配边界规范（P0/P1/P2 分级、插件职责、P2 JSON 候选、禁区、中文报告模板） |
 | `scripts/pi-adapt-core.mjs` + `.d.mts` | 纯函数核心（版本比较、增量 CHANGELOG 提取、防重决策、引擎选择、Prompt/PR 拼装） |
-| `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `finalize` / `publish-features` / `email`） |
+| `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `finalize` / `publish-features` / `email` / `diagnostics`） |
+| `scripts/pi-adapt-diagnostics.mjs` + `.d.mts` | 持久子进程日志、失败阶段记录、脱敏诊断快照与代码 diff |
+| `test/scripts/pi-adapt-diagnostics.test.ts` | 失败 / 超时 / 日志落盘 / 脱敏 / 附件收集的离线回归 |
 | `scripts/pi-adapt-features.mjs` + `.d.mts` | P2 候选校验、Issue 防重、原生 Feature 类型与审查评论发布 |
 | `test/scripts/pi-adapt-features.test.ts` | P2 校验、GitHub 发布与重跑恢复的离线测试 |
 | `test/scripts/pi-adapt.test.ts` | 纯函数核心单元测试（随 `npm test` 一起执行） |
@@ -111,12 +113,34 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 - **防重与人工结论**：prepare 给 AI open / closed Issue 快照供语义去重；发布前分页重查全部 Issue，以稳定 key（不含版本）及相同标题防重，排除 PR。已关闭的不重开；人工同名 Issue 只引用，不改正文、不重复 @。已有自动提案不覆盖人工编辑，仅补齐缺失的 Feature 类型或审查评论。同一功能改名的人工 Issue 依赖 AI 的语义判断，不保证机械防重。
 - **独立于代码改动**：即使仅升级依赖或 force 后没有代码改动 / 没有 PR，相关候选仍可发布。无新版本或已有适配 PR 覆盖版本时仍在 check 阶段跳过，不调用 AI、不新提 Issue。
 
-## 五、异常与人工介入
+## 五、运行诊断附件（Artifact）
+
+工作流在成功、失败或取消后都**尝试**执行诊断收集和上传，在本次 Actions 运行页面底部 **Artifacts** 下载 `pi-adapt-diagnostics-<run_id>-<attempt>`，保留 **14 天**。这是运行附件，不是 Git 提交，不进入 PR 的代码改动。
+
+| 文件 | 内容 |
+| :--- | :--- |
+| `prompt.md` | 本轮 AI 输入（生成后才存在） |
+| `agent.log` | AI stdout / stderr，执行时持续落盘，异常退出仍保留先前输出 |
+| `report.md` / `feature-proposals.json` | AI 已写出的报告及 P2 候选（未完成时可能缺失或不完整） |
+| `install.log` / `baseline-check.log` / `baseline-test.log` | 安装及升级后基线检查日志 |
+| `checks.log` / `failure.log` | 最终门禁结果与命令异常 |
+| `changes.patch` | 本轮启动前 HEAD 到当前代码的 diff，含未跟踪的普通文本文件；PR 提交后仍能保留本轮改动 |
+| `result.json` | 版本 / 模型、AI 退出码 / 信号 / 超时标记、阶段状态、PR 链接、实际包含文件和收集异常 |
+
+- 原始日志在 runner 临时目录持续写入，上传前只复制固定白名单并脱敏；不上传 `state.json`、环境变量全集、`agent/`、`auth.json` 或其他任意临时文件。每次上传指向新建的独立快照目录，避免夹带旧轮次资料。
+- 使用当前配置的 API Key / GitHub Token / SMTP 凭据值（含常见编码形式）做替换，同时过滤常见 token、Bearer、password / API Key 格式及私钥块。脱敏不是针对任意未知敏感内容的完整安全保证；附件仍可能包含仓库源码或业务文字，需注意仓库附件可见范围。
+- 单个资料文件超过 **10 MiB** 时不复制，在结果与 Summary 中注明；二进制或凭据路径的未跟踪文件不纳入 patch。没有生成的文件不伪造；某项收集失败尽量保留其他资料。
+- Actions Summary 展示版本、模型、失败阶段、超时标记、已有 PR 链接和附件名称。附件以实际上传成功为准：checkout 未完成、runner 崩溃、强制终止、整个 job 超时或上传网络失败，都可能使附件无法保存。
+- AI 自身默认 20 分钟超时，子进程超时后终止其进程树，不响应时升级终止；AI 步骤设置 22 分钟上限。整个 job 仍是 35 分钟，附件收集 / 上传分别设置 2 / 3 分钟上限。
+- **AI 超时或异常退出仍停止后续自动提交 / PR / P2 Issue，不自动发布残缺成果**。仅下载诊断资料供人工接手；AI 正常结束但门禁失败仍保留原有 Draft PR 行为。脱敏可能改变 patch 内容，应用前必须人工检查。
+- 不增加失败邮件、自动重试、人工分支保护或 AI 改动硬边界；本次仅改进诊断保留。无更新的跳过运行只产生小型结果附件，仍不调用 AI。
+
+## 六、异常与人工介入
 
 - **AI 未能修完所有报错**：`finalize` 不会丢弃成果，而是自动把 PR 设为 **Draft PR**，并在 PR 正文里附上各项检查结果与失败日志折叠块，供人工接手在 `chore/adapt-pi` 分支上继续修复。
 - **pi 连续发布多个小版本**：已有未合并的 `chore/adapt-pi` PR 但新版本高于其目标版本时，下次定时任务会基于最新 `main` 重置 `chore/adapt-pi`、提取完整区间的增量 CHANGELOG 并直接更新原 PR，不会刷屏开多个 PR。
 - **P2 发布失败**：不会阻止已经完成的适配 PR，但会让 workflow 报错；检查 Issues 权限、Feature 类型与候选格式。新建成功但评论失败时重跑可补评论而不重复建 Issue；由于版本防重仍存在，联调重试需要勾选 `force`。没有未解决的候选时不会读写 GitHub Issue API（prepare 的只读快照除外）。
-- **AI 凭据失效或 CLI 崩溃**：`run-agent` 步骤直接失败报错，不会提交残缺改动。
+- **AI 凭据失效或 CLI 崩溃**：`run-agent` 步骤直接失败报错，不会提交残缺改动；检查本次运行的诊断 Artifact，其中可能保留部分日志、报告和 diff。
 - **未配置 `DEEPSEEK_API_KEY`**：仅在需要适配时校验，未发现新版本仍零 AI 消耗退出；不会尝试旧供应商凭据。
 - **模型 ID 无效**：检查 `PI_ADAPT_MODEL`，仅接受上述官方模型 ID，不接受路由前缀、模糊名称或 thinking 后缀。
 - **DeepSeek 报 401 / 余额不足 / 限流**：检查官方平台 Key、余额和 API 服务状态。改用官方协议不代表可以消除网络或服务端故障；失败时仍停止流程，不提交残缺改动。
