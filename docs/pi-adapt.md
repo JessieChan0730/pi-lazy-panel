@@ -1,6 +1,6 @@
 # pi 新版本自动适配指南
 
-仓库内置了一套基于 GitHub Actions 的自动适配工作流（`.github/workflows/pi-adapt.yml`），每天北京时间 **13:00 和 00:00** 定时检测 npm 上 `@earendil-works/pi-coding-agent` 是否有新版本，有更新时自动拉取增量 `CHANGELOG.md`、通过 pi CLI 直连 DeepSeek 官方平台分析与适配、跑完仓库门禁后提 PR 通知人工 Review。
+仓库内置了一套基于 GitHub Actions 的自动适配工作流（`.github/workflows/pi-adapt.yml`），每天北京时间 **13:00 和 00:00** 定时检测 npm 上 `@earendil-works/pi-coding-agent` 是否有新版本，有更新时自动拉取增量 `CHANGELOG.md`、通过 pi CLI 直连 DeepSeek 官方平台分析与适配、跑完仓库门禁后提 PR 通知人工 Review；与插件职责相关、需要产品决策的 P2 新功能另提原生 **Type = Feature** 的 Issue，评论 @ 维护者审批，不自动实现。
 
 定时表达式为 `0 5,16 * * *`（UTC 05:00 / 16:00），每天检查两次，安排在 DeepSeek 非高峰时段。GitHub Actions 定时触发可能延迟，实际模型调用与计费时段以请求发生时为准。
 
@@ -17,9 +17,11 @@
 | 文件 | 作用 |
 | :--- | :--- |
 | `.github/workflows/pi-adapt.yml` | 定时（每天北京时间 13:00 / 00:00）与手动（`workflow_dispatch`）触发的工作流 |
-| `.github/prompts/pi-adapt.md` | AI 适配边界规范（P0/P1/P2 分级、代码风格、禁区、五段式中文报告模板） |
+| `.github/prompts/pi-adapt.md` | AI 适配边界规范（P0/P1/P2 分级、插件职责、P2 JSON 候选、禁区、中文报告模板） |
 | `scripts/pi-adapt-core.mjs` + `.d.mts` | 纯函数核心（版本比较、增量 CHANGELOG 提取、防重决策、引擎选择、Prompt/PR 拼装） |
-| `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `finalize` / `email`） |
+| `scripts/pi-adapt.mjs` | CLI 编排入口（`check` / `prepare` / `run-agent` / `finalize` / `publish-features` / `email`） |
+| `scripts/pi-adapt-features.mjs` + `.d.mts` | P2 候选校验、Issue 防重、原生 Feature 类型与审查评论发布 |
+| `test/scripts/pi-adapt-features.test.ts` | P2 校验、GitHub 发布与重跑恢复的离线测试 |
 | `test/scripts/pi-adapt.test.ts` | 纯函数核心单元测试（随 `npm test` 一起执行） |
 
 调整 AI 的适配边界或报告格式时，只需修改 `.github/prompts/pi-adapt.md`，不需要改脚本。
@@ -45,11 +47,11 @@
 | Variable 名称 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `PI_ADAPT_MODEL` | `deepseek-flash` | 可选，支持 `deepseek-flash` / `deepseek-v4-pro`；留空使用 Flash |
-| `PI_ADAPT_REVIEWER` | 仓库所有者 | 自动指派 Assignee / Reviewer 的 GitHub 用户名 |
+| `PI_ADAPT_REVIEWER` | 仓库所有者 | PR Assignee / Reviewer 与 P2 Issue 评论 @ 的单个 GitHub 用户名（本仓库默认 `JessieChan0730`） |
 
 **从旧配置迁移**：新增 Secret `DEEPSEEK_API_KEY`，将 `PI_ADAPT_MODEL` 清空或改为 `deepseek-flash`。旧的 `deepseek-v4.1-flash` 是非官方调用名称，会在检查阶段被拒绝。删除不再使用的 `PI_ADAPT_AGENT` Variable；旧 Anthropic/OpenAI Secrets 与端点不会被工作流读取。官方模型说明见 [Models & Pricing](https://api-docs.deepseek.com/quick_start/pricing)。
 
-### 3. PR 权限与可选 Fine-grained PAT
+### 3. PR / Issue 权限与可选 Fine-grained PAT
 
 工作流优先使用 `PI_ADAPT_GH_TOKEN`，未配置时自动回退到 GitHub 内置 `GITHUB_TOKEN`：
 
@@ -59,10 +61,12 @@
 - **配置 Fine-grained PAT（`PI_ADAPT_GH_TOKEN`）**：
   1. GitHub 个人 **`Settings` → `Developer settings` → `Personal access tokens` → `Fine-grained tokens` → `Generate new token`**。
   2. **Repository access** 仅勾选 `JessieChan0730/pi-lazy-panel`。
-  3. **Repository permissions** 仅开启 **`Contents: Read and write`** 与 **`Pull requests: Read and write`**。
+  3. **Repository permissions** 开启 **`Contents: Read and write`**、**`Pull requests: Read and write`** 与 **`Issues: Read and write`**（已有 PAT 也需补 Issues 权限）。
   4. 生成后存入仓库 Secret `PI_ADAPT_GH_TOKEN`。
   - 优点：PR 会自动触发 `ci.yml` 展示正式 Checks 状态；
   - 注意：GitHub 不允许 PR 作者 Review 自己的 PR，建议配合下方可选 SMTP 邮件通知。
+
+工作流自身声明 `issues: write`。仓库需要启用 Issues 及原生 **Feature Issue Type**；脚本通过 `type: "Feature"` 创建并核对返回类型，不用 `feature` 标签冒充 Type。不支持该类型或权限不足时明确失败，不悄悄降级。
 
 ### 4. 可选：SMTP 直发邮件通知（`Secrets` 页签）
 
@@ -96,10 +100,22 @@ GH_TOKEN=$(gh auth token) node scripts/pi-adapt.mjs check --dry-run
 
 ---
 
-## 四、异常与人工介入
+## 四、P2 功能提案边界与审查
+
+- **插件定位**：lazygit 风格的会话管理与浏览 TUI，SESSIONS / TREE / CONTENT 联动；不是 pi 的全功能控制中心。
+- **可评估**：直接改善会话恢复 / 管理 / 归档 / fork / clone、树导航 / 标签 / 摘要、内容浏览 / 搜索、导入导出分享、会话信息 / 上下文 / 压缩，或支撑这些流程的面板设置与交互的新能力。例如新增会话比较或分支预览 API。
+- **不提 Issue**：`/mcp` 与 MCP 管理、通用登录 / 登出、模型切换 / thinking / scoped-models、Provider / 价格与无关内置工具更新。新命令或新面板本身不是提案理由。
+- **先核对再建议**：AI 必须读项目说明、设计和当前代码 / 测试，说明已有能力、真实缺口、用户收益、最小范围、风险与需维护者决定的事项。已实现的不重复提；P0 破坏性适配与 P1 小同步仍在适配 PR 中完成，不转成 P2。
+- **证据与候选**：AI 输出临时 `feature-proposals.json`（最多 5 个独立提案），每项必须有允许领域、稳定 key、本次增量版本、对应 CHANGELOG 原文证据及相关性 / 缺口 / 方案 / 风险。无相关新功能也必须写空数组；缺文件、格式不合法、证据不匹配或包含排除命令时拒绝发布，不从报告自由文本猜 Issue。领域及证据是脚本硬校验，业务相关性和新功能价值仍由 AI 判断、最终人工审查。
+- **发布顺序**：外部 workflow 在适配 PR 步骤后创建原生 Type=Feature Issue，再另发评论 `@JessieChan0730`（可用 `PI_ADAPT_REVIEWER` 改）；AI 不直接写 GitHub。正文含版本、上游证据、插件关系、当前缺口、最小接入范围、风险及 PR / Workflow 链接。创建提案不代表批准，不自动实现 / 合并。
+- **防重与人工结论**：prepare 给 AI open / closed Issue 快照供语义去重；发布前分页重查全部 Issue，以稳定 key（不含版本）及相同标题防重，排除 PR。已关闭的不重开；人工同名 Issue 只引用，不改正文、不重复 @。已有自动提案不覆盖人工编辑，仅补齐缺失的 Feature 类型或审查评论。同一功能改名的人工 Issue 依赖 AI 的语义判断，不保证机械防重。
+- **独立于代码改动**：即使仅升级依赖或 force 后没有代码改动 / 没有 PR，相关候选仍可发布。无新版本或已有适配 PR 覆盖版本时仍在 check 阶段跳过，不调用 AI、不新提 Issue。
+
+## 五、异常与人工介入
 
 - **AI 未能修完所有报错**：`finalize` 不会丢弃成果，而是自动把 PR 设为 **Draft PR**，并在 PR 正文里附上各项检查结果与失败日志折叠块，供人工接手在 `chore/adapt-pi` 分支上继续修复。
 - **pi 连续发布多个小版本**：已有未合并的 `chore/adapt-pi` PR 但新版本高于其目标版本时，下次定时任务会基于最新 `main` 重置 `chore/adapt-pi`、提取完整区间的增量 CHANGELOG 并直接更新原 PR，不会刷屏开多个 PR。
+- **P2 发布失败**：不会阻止已经完成的适配 PR，但会让 workflow 报错；检查 Issues 权限、Feature 类型与候选格式。新建成功但评论失败时重跑可补评论而不重复建 Issue；由于版本防重仍存在，联调重试需要勾选 `force`。没有未解决的候选时不会读写 GitHub Issue API（prepare 的只读快照除外）。
 - **AI 凭据失效或 CLI 崩溃**：`run-agent` 步骤直接失败报错，不会提交残缺改动。
 - **未配置 `DEEPSEEK_API_KEY`**：仅在需要适配时校验，未发现新版本仍零 AI 消耗退出；不会尝试旧供应商凭据。
 - **模型 ID 无效**：检查 `PI_ADAPT_MODEL`，仅接受上述官方模型 ID，不接受路由前缀、模糊名称或 thinking 后缀。
