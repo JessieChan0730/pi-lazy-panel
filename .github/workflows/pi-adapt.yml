@@ -1,6 +1,6 @@
 name: Pi Auto Adapt
 
-# 定时检测 npm 上 @earendil-works/pi-coding-agent 的新版本：
+# 检测 npm 上 @earendil-works/pi-coding-agent 的新版本（由外部定时器或手动通过 workflow_dispatch 触发）：
 #   1. 无新版本或已有未合并 PR 覆盖该版本时直接退出（0 AI 消耗，约 10 秒结束）
 #   2. 有新版本时自动准备分支与增量上下文，通过 pi CLI 直连 DeepSeek 官方平台分析并适配
 #   3. 统一复用 scripts/checks.mjs 跑门禁，开正式 PR（全过）或 Draft PR（仍有失败项）
@@ -8,9 +8,6 @@ name: Pi Auto Adapt
 #
 # 配置说明见 docs/pi-adapt.md。
 on:
-  schedule:
-    # GitHub cron 使用 UTC：05:17 / 17:17 对应北京时间 13:17 / 次日 01:17（避开整点高峰）。
-    - cron: "17 5,17 * * *"
   workflow_dispatch:
     inputs:
       target_version:
