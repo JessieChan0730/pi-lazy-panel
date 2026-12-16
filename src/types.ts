@@ -288,13 +288,48 @@ export interface ForkPoint {
 	text: string;
 }
 
+/** Message-count breakdown of a session (mirrors pi's /session Messages section). */
+export interface SessionMessageCounts {
+	user: number;
+	assistant: number;
+	toolCalls: number;
+	toolResults: number;
+}
+
+/** Token totals across all billed entries in a session (mirrors pi's /session Tokens section). */
+export interface SessionTokenTotals {
+	/** Uncached input tokens (`usage.input`). */
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+}
+
+/** Cost and token subtotal for one provider/model bucket (or Tools/summaries). */
+export interface SessionCostEntry {
+	key: string;
+	cost: number;
+	tokens: number;
+	/** True for non-model-attributed usage (tool results, compactions, branch summaries). */
+	isToolsAndSummaries?: boolean;
+}
+
 /** Data shown in the Session Info dialog (mirrors /session). */
 export interface SessionInfo {
 	name?: string;
+	/** Provider of the latest model change, if known (suppresses redundant single-model cost breakdown). */
+	provider?: string;
 	model?: string;
 	messages: number;
+	/** Message / tool breakdown (absent on lightweight test stubs). */
+	messageCounts?: SessionMessageCounts;
+	/** Total tokens across all billed entries (`input + output + cacheRead + cacheWrite`). */
 	tokens: number;
+	/** Token breakdown for input / cache hit rate / output display. */
+	tokenTotals?: SessionTokenTotals;
 	cost: number;
+	/** Per-model cost breakdown (plus Tools/summaries), sorted by descending cost. */
+	costBreakdown?: SessionCostEntry[];
 	createdAt: number;
 	updatedAt: number;
 	path: string;
