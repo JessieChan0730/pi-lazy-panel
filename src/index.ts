@@ -22,6 +22,7 @@ import {
 	compactSession,
 	copyLastReply,
 	copyText,
+	deleteCurrentSession,
 	deleteSession,
 	forkSession,
 	isCurrentSession,
@@ -49,6 +50,7 @@ import type { ActionSource, DataSource } from "./ui/ports.ts";
 import { attachKeyLog } from "./ui/key-log.ts";
 import { attachMouse } from "./ui/mouse-input.ts";
 import { mountPanelOverlay } from "./ui/overlay-lifecycle.ts";
+import { sameSessionFile } from "./utils/session-file-key.ts";
 
 /** 读本插件 package.json 的版本号，展示在 footer 右下角；读不到就返回空串（不显示）。 */
 function extensionVersion(): string {
@@ -156,10 +158,21 @@ async function openPanel(
 		resumeSession: (file) => resumeSession(ctx, file),
 		restoreNode: (file, entryId, options) => restoreNode(ctx, file, entryId, options),
 		deleteSession: async (file) => {
+			if ((isCurrentSession(ctx, file) && !ctx.isIdle()) || data.listRunningSessions?.().some((running) => sameSessionFile(running, file))) {
+				throw new Error(t("alert.cannotDeleteRunning"));
+			}
 			const method = await deleteSession(ctx, file);
 			sessions.invalidate(file);
 			return method;
 		},
+		deleteCurrentSession: (file) => deleteCurrentSession(ctx, file, {
+			// withSession 会在旧扩展销毁后执行：这里只捕获普通路径，不使用旧 data / ctx。
+			isRunning: () => listRunningSessions(agentDir).some((running) => sameSessionFile(running, file)),
+			onDeleted: async () => {
+				const saved = await updateSessionFileState(agentDir, { type: "delete", files: [file] });
+				return saved.warning ? t("status.sessionStateSavedWarning", { error: saved.warning }) : undefined;
+			},
+		}),
 		updateSessionState: (change) => updateSessionFileState(getAgentDir(), change),
 		renameSession: async (file, name) => {
 			await renameSession(pi, ctx, file, name);

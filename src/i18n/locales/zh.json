@@ -93,6 +93,7 @@
   },
   "alert": {
     "cannotDeleteActive": "不能删除当前会话",
+    "cannotDeleteRunning": "不能删除正在运行的会话",
     "ok": "知道了"
   },
   "command": {
@@ -369,7 +370,10 @@
     "delete": "删除会话？",
     "deleteN_one": "删除 {{count}} 个会话？",
     "deleteN_other": "删除 {{count}} 个会话？",
-    "deleteSkipped": "已跳过当前会话",
+    "deleteProtectedSkipped": "已跳过当前 / 运行中的会话",
+    "deleteCurrent": "强制删除当前会话？",
+    "deleteCurrentForce": "强制删除并新建空白会话",
+    "deleteCurrentKeep": "保留当前会话",
     "clone": "克隆会话？",
     "fork": "分叉会话？",
     "import": "导入并切换过去？",
@@ -484,6 +488,7 @@
     "deleteFailed": "删除失败：{{error}}",
     "movedToTrash": "会话已移到回收站",
     "deleted": "会话已删除",
+    "deleteCurrentFailed": "已打开空白会话，但原会话未删除：{{error}}",
     "sessionsDeleted_one": "已删除 {{count}} 个会话",
     "sessionsDeleted_other": "已删除 {{count}} 个会话",
     "batchDeletedFailed": "已删除 {{deleted}} 个，{{failed}} 个失败 —— {{error}}",

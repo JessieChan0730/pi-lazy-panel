@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -9,6 +10,7 @@ import { CURRENT_SESSION_VERSION, getAgentDir, SessionManager, type ExtensionAPI
 import extension from "../../src/index.ts";
 import { LazyPanel } from "../../src/ui/app.ts";
 import { DISABLE_MOUSE, ENABLE_MOUSE } from "../../src/ui/mouse-input.ts";
+import { loadSessionFileState } from "../../src/config/archive.ts";
 
 const theme = {
 	fg: (_c: string, s: string) => s,
@@ -511,6 +513,63 @@ test("a session switch that disposes the panel without done() still ends the com
 	panels[1]!.handleInput("q");
 	await second;
 	assert.equal(listeners.size, 0);
+});
+
+test("force-delete current session is wired through replacement, cleans shared metadata after panel disposal and notifies the fresh ctx", async (ctx) => {
+	const dir = await mkdtemp(join(tmpdir(), "lazy-panel-force-delete-"));
+	const previous = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = dir;
+	ctx.after(async () => {
+		if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previous;
+		await rm(dir, { recursive: true, force: true });
+	});
+	await writeFile(join(dir, "lazy-panel.json"), JSON.stringify({ locale: "en" }));
+	const file = join(dir, "current.jsonl");
+	const now = new Date();
+	await writeFile(file, [
+		{ type: "session", version: CURRENT_SESSION_VERSION, id: "current", timestamp: now.toISOString(), cwd: dir },
+		{ type: "message", id: "u1", parentId: null, timestamp: now.toISOString(), message: { role: "user", content: [{ type: "text", text: "old conversation" }], timestamp: now.getTime() } },
+	].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+	ctx.mock.method(SessionManager, "list", async () => [{ path: file, id: "current", cwd: dir, name: "Current", created: now, modified: now, messageCount: 1, firstMessage: "old conversation", allMessagesText: "old conversation" }]);
+	let panel: LazyPanel | undefined;
+	let replaced = false;
+	let finished = false;
+	const notices: string[] = [];
+	const context = {
+		mode: "tui", cwd: dir, isProjectTrusted: () => false,
+		isIdle: () => {
+			assert.equal(replaced, false);
+			return true;
+		},
+		sessionManager: SessionManager.open(file),
+		newSession: async (options: Parameters<ExtensionCommandContext["newSession"]>[0]) => {
+			assert.ok(existsSync(file), "replacement always precedes removal");
+			replaced = true;
+			panel!.dispose();
+			await options?.withSession?.({ sessionManager: SessionManager.inMemory(dir), ui: { notify: (text: string) => notices.push(text) } } as never);
+			finished = true;
+			return { cancelled: false };
+		},
+		ui: fakeUi({ custom: (factory: PanelFactory) => new Promise<void>((resolve) => {
+			panel = factory({ mode: "fullscreen", terminal: { rows: 24, columns: 120 }, requestRender: () => {} }, theme, {}, resolve);
+		}), notify: () => assert.fail("outgoing ui must not receive notifications") }),
+	} as unknown as ExtensionCommandContext;
+	const command = registeredCommand();
+	const pending = command.handler("", context);
+	await until(() => panel !== undefined, "panel opened");
+	await panel!.load();
+	// Concurrent metadata changes are read at cleanup time, not from the panel snapshot.
+	await writeFile(join(dir, "lazy-panel-state.json"), JSON.stringify({ version: 1, pinned: [file], archived: [file] }));
+	panel!.handleInput("d");
+	assert.match(panel!.render(120).join("\n"), /Force-delete the current session/);
+	panel!.handleInput("y");
+	await pending;
+	await until(() => finished, "deletion finishes even after the old panel command resolves");
+	assert.equal(replaced, true);
+	assert.equal(existsSync(file), false);
+	assert.deepEqual(loadSessionFileState(dir), { pinned: [], archived: [] });
+	assert.match(notices[0]!, /session (deleted|moved to trash)/);
 });
 
 test("settings command preserves the non-TUI guard", async () => {

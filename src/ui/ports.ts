@@ -118,6 +118,8 @@ export interface ActionSource {
 	restoreNode(sessionFile: string, entryId: string, options: RestoreOptions): Promise<EnterOutcome>;
 	/** d in SESSIONS (after confirmation): remove the file; resolves to how it was removed. */
 	deleteSession?(sessionFile: string): Promise<DeleteMethod>;
+	/** Explicit force confirmation only: replace an idle current session with a blank one, then delete it. */
+	deleteCurrentSession?(sessionFile: string): Promise<EnterOutcome>;
 	/** Atomically merge a pin / archive / deletion change into the latest metadata. */
 	updateSessionState?(change: SessionFileChange): Promise<SessionFileUpdate>;
 	/** r in SESSIONS: set the display name ("" clears it). */

@@ -145,6 +145,110 @@ function fakeHost(opts: FakeHostOptions = {}) {
 	};
 }
 
+test("delete: an idle current session needs force consent, including a single selected row", async () => {
+	for (const selected of [false, true]) {
+		const forced: string[] = [];
+		const h = fakeHost({ currentSessionFile: row(1).file, data: { isAgentIdle: () => true }, actions: {
+			deleteSession: async () => assert.fail("current file must not be removed directly"),
+			deleteCurrentSession: async (file) => {
+				forced.push(file);
+				return "switched";
+			},
+		} });
+		if (selected) h.state.selectedSessionFiles.add(row(1).file);
+		confirmDeleteSession(h.host);
+		assert.equal(h.menu().title, t("confirm.deleteCurrent"));
+		assert.deepEqual(h.menu().items, [t("confirm.deleteCurrentForce"), t("confirm.deleteCurrentKeep")]);
+		assert.equal(h.menu().initialIndex, CONFIRM_NO_INDEX);
+		h.menu().onSelect(CONFIRM_NO_INDEX);
+		assert.deepEqual(forced, []);
+		confirmDeleteSession(h.host);
+		h.menu().onCancel();
+		assert.deepEqual(forced, []);
+		confirmDeleteSession(h.host);
+		h.menu().onSelect(CONFIRM_YES_INDEX);
+		await flush();
+		assert.deepEqual(forced, [row(1).file]);
+		assert.deepEqual(h.entered, ["delete"]);
+	}
+});
+
+test("delete: local and remote running targets are refused, and force confirmation rechecks activity", async () => {
+	for (const remote of [false, true]) {
+		let running = true;
+		const h = fakeHost({ currentSessionFile: row(1).file, data: {
+			isAgentIdle: () => remote || !running,
+			listRunningSessions: () => remote && running ? [row(1).file] : [],
+		}, actions: {
+			deleteSession: async () => assert.fail("running file must not be removed"),
+			deleteCurrentSession: async () => assert.fail("running session must not be replaced"),
+		} });
+		confirmDeleteSession(h.host);
+		assert.equal(h.menu().title, t("alert.cannotDeleteRunning"));
+		assert.equal(h.menu().items.length, 1);
+		h.menu().onCancel();
+		running = false;
+		confirmDeleteSession(h.host);
+		assert.equal(h.menu().title, t("confirm.deleteCurrent"));
+		running = true;
+		h.menu().onSelect(CONFIRM_YES_INDEX);
+		await flush();
+		assert.equal(h.menu().title, t("alert.cannotDeleteRunning"));
+		assert.deepEqual(h.entered, []);
+	}
+});
+
+test("delete: a non-current running target cannot be removed, even after ordinary confirmation opens", async () => {
+	let running = true;
+	const h = fakeHost({ currentSessionFile: row(3).file, data: { listRunningSessions: () => running ? [row(1).file] : [] }, actions: {
+		deleteSession: async () => assert.fail("running target must not be removed"),
+	} });
+	confirmDeleteSession(h.host);
+	assert.equal(h.menu().title, t("alert.cannotDeleteRunning"));
+	h.menu().onCancel();
+	running = false;
+	confirmDeleteSession(h.host);
+	running = true;
+	h.menu().onSelect(CONFIRM_YES_INDEX);
+	await flush();
+	assert.equal(h.menu().title, t("alert.cannotDeleteRunning"));
+});
+
+test("delete: batches skip current / running targets and recheck each remaining file before removal", async () => {
+	let running = [row(2).file];
+	const removed: string[] = [];
+	const h = fakeHost({ currentSessionFile: row(1).file, data: { listRunningSessions: () => running }, actions: {
+		deleteSession: async (file) => {
+			removed.push(file);
+			return "unlink";
+		},
+		deleteCurrentSession: async () => assert.fail("batch must not implicitly force-delete current session"),
+	} });
+	for (const session of [row(1), row(2), row(3)]) h.state.selectedSessionFiles.add(session.file);
+	confirmDeleteSession(h.host);
+	assert.equal(h.menu().title, deleteSessionsTitle(1));
+	assert.equal(h.menu().subject, t("confirm.deleteProtectedSkipped"));
+	running = [row(2).file, row(3).file];
+	h.menu().onSelect(CONFIRM_YES_INDEX);
+	await flush();
+	assert.deepEqual(removed, []);
+	assert.match(h.statuses.at(-1)!, /Can't delete a running session/);
+	assert.equal(h.state.selectedSessionFiles.has(row(3).file), true, "a target that starts running during confirmation stays selected");
+});
+
+test("delete: force confirmation cannot execute after disposal", async () => {
+	let disposed = false;
+	const h = fakeHost({ currentSessionFile: row(1).file, disposed: () => disposed, actions: {
+		deleteSession: async () => assert.fail("must not remove directly"),
+		deleteCurrentSession: async () => assert.fail("must not replace after disposal"),
+	} });
+	confirmDeleteSession(h.host);
+	disposed = true;
+	h.menu().onSelect(CONFIRM_YES_INDEX);
+	await flush();
+	assert.deepEqual(h.entered, []);
+});
+
 test("resume: switching away from a running session confirms first; cancelling leaves it untouched", async () => {
 	const resumed: string[] = [];
 	const h = fakeHost({
@@ -471,7 +575,7 @@ test("batch delete: one confirmation, the open session is left out, a failure st
 	confirmDeleteSession(h.host);
 	assert.equal(h.state.mode, "confirm");
 	assert.equal(h.menu().title, deleteSessionsTitle(2), "the open session is not counted");
-	assert.equal(h.menu().subject, t("confirm.deleteSkipped"), "only the skip notice, no joined titles");
+	assert.equal(h.menu().subject, t("confirm.deleteProtectedSkipped"), "only the skip notice, no joined titles");
 	assert.deepEqual([...h.state.selectedSessionFiles].sort(), ["/tmp/s2.jsonl", "/tmp/s3.jsonl"], "…and no longer selected");
 	h.menu().onSelect(CONFIRM_YES_INDEX);
 	await flush();

@@ -93,6 +93,7 @@
   },
   "alert": {
     "cannotDeleteActive": "Can't delete the active session",
+    "cannotDeleteRunning": "Can't delete a running session",
     "ok": "OK"
   },
   "command": {
@@ -369,7 +370,10 @@
     "delete": "Delete session?",
     "deleteN_one": "Delete {{count}} session?",
     "deleteN_other": "Delete {{count}} sessions?",
-    "deleteSkipped": "current session skipped",
+    "deleteProtectedSkipped": "current / running sessions skipped",
+    "deleteCurrent": "Force-delete the current session?",
+    "deleteCurrentForce": "Force-delete and start a blank session",
+    "deleteCurrentKeep": "Keep the current session",
     "clone": "Clone session?",
     "fork": "Fork session?",
     "import": "Import and switch to it?",
@@ -484,6 +488,7 @@
     "deleteFailed": "delete failed: {{error}}",
     "movedToTrash": "session moved to trash",
     "deleted": "session deleted",
+    "deleteCurrentFailed": "A blank session was opened, but the old session was not deleted: {{error}}",
     "sessionsDeleted_one": "{{count}} session deleted",
     "sessionsDeleted_other": "{{count}} sessions deleted",
     "batchDeletedFailed": "deleted {{deleted}}, {{failed}} failed — {{error}}",

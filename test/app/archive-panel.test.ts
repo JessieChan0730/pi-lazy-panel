@@ -515,6 +515,32 @@ test("d refuses the current session; a confirmed archive delete removes the file
 	assert.match(h.footer(), /moved to trash/);
 });
 
+test("archive d protects running sessions and force-deletes an idle current session only after consent", async (t) => {
+	for (const running of [true, false]) {
+		const alpha = row("alpha").file;
+		const forced: string[] = [];
+		const h = harness(t, { store: { value: { pinned: [], archived: [alpha] } }, current: alpha,
+			data: { isAgentIdle: () => !running },
+			actions: { deleteCurrentSession: async (file) => {
+				forced.push(file);
+				return "switched";
+			} },
+		});
+		await h.panel.load();
+		await h.press("X");
+		await h.press("d");
+		assert.match(h.text(), running ? /Can't delete a running session/ : /Force-delete the current session/);
+		await h.press("\r");
+		assert.deepEqual(forced, []);
+		if (!running) {
+			await h.press("d");
+			await h.press("y");
+			assert.deepEqual(forced, [alpha]);
+		}
+		assert.deepEqual(h.deletes, [], "the current file is never removed by the ordinary action");
+	}
+});
+
 test("D deletes only the rows visible after search and project filtering", async (t) => {
 	const archived = [row("alpha").file, row("beta").file, row("gamma").file];
 	const h = harness(t, { store: { value: { pinned: [], archived } } });
