@@ -65,14 +65,11 @@ test("pi-adapt workflow: only wires DeepSeek credentials and reuses installed pi
 	assert.match(workflow, /PI_ADAPT_AGENT: deepseek/);
 });
 
-test("pi-adapt workflow: checks twice daily at 13:17 and 01:17 in Asia/Shanghai", () => {
+test("pi-adapt workflow: triggers via workflow_dispatch without GitHub Actions cron schedule", () => {
 	const workflow = readFileSync(new URL("../../.github/workflows/pi-adapt.yml", import.meta.url), "utf8");
-	const schedules = [...workflow.matchAll(/- cron: "([^"]+)"/g)].map((match) => match[1]);
-	assert.deepEqual(schedules, ["17 5,17 * * *"]);
-	const beijingTime = new Intl.DateTimeFormat("en-GB", {
-		timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-	});
-	assert.deepEqual([5, 17].map((hour) => beijingTime.format(new Date(Date.UTC(2026, 0, 1, hour, 17)))), ["13:17", "01:17"]);
+	assert.match(workflow, /^\s*workflow_dispatch:/m);
+	assert.doesNotMatch(workflow, /^\s*schedule:/m);
+	assert.doesNotMatch(workflow, /- cron:/);
 });
 
 const SAMPLE_CHANGELOG = [
