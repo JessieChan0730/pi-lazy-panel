@@ -7,7 +7,7 @@
  */
 
 import { type ExtensionCommandContext, SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
-import type { ContentBlock, ForkPoint, SessionInfo } from "../types.ts";
+import type { ContentBlock, ForkPoint, SessionCostEntry, SessionInfo } from "../types.ts";
 import { normalizeNewlines, singleLine } from "../utils/format.ts";
 
 export type BranchSessionReader = Pick<ExtensionCommandContext["sessionManager"], "getBranch" | "getEntries" | "getLeafId">;
@@ -148,7 +148,65 @@ function summarizeArgs(args: Record<string, unknown> | undefined): string {
 
 export type InfoSessionReader = Pick<ExtensionCommandContext["sessionManager"], "getHeader" | "getEntries" | "getSessionId" | "getSessionName">;
 
-/** Gather the data shown by the Session Info dialog (mirrors /session). */
+/** Non-model-attributed usage bucket name (matches pi's `getUsageCostBreakdown`). */
+const TOOLS_AND_SUMMARIES_KEY = "Tools/summaries";
+
+interface UsageLike {
+	input?: number;
+	output?: number;
+	cacheRead?: number;
+	cacheWrite?: number;
+	cost?: { total?: number };
+}
+
+interface MutableUsageBucket {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	isToolsAndSummaries?: boolean;
+}
+
+function createUsageBucket(isToolsAndSummaries?: boolean): MutableUsageBucket {
+	return {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		cost: 0,
+		...(isToolsAndSummaries ? { isToolsAndSummaries: true } : {}),
+	};
+}
+
+/** Accumulate one usage record into a mutable bucket (missing fields default to 0 for legacy files). */
+function addUsage(bucket: MutableUsageBucket, usage: UsageLike): void {
+	bucket.input += usage.input ?? 0;
+	bucket.output += usage.output ?? 0;
+	bucket.cacheRead += usage.cacheRead ?? 0;
+	bucket.cacheWrite += usage.cacheWrite ?? 0;
+	bucket.cost += usage.cost?.total ?? 0;
+}
+
+function recordUsage(
+	totals: MutableUsageBucket,
+	breakdown: Map<string, MutableUsageBucket>,
+	key: string | undefined,
+	usage: UsageLike | undefined,
+	isToolsAndSummaries?: boolean,
+): void {
+	if (!usage) return;
+	addUsage(totals, usage);
+	if (!key) return;
+	let bucket = breakdown.get(key);
+	if (!bucket) {
+		bucket = createUsageBucket(isToolsAndSummaries);
+		breakdown.set(key, bucket);
+	}
+	addUsage(bucket, usage);
+}
+
+/** Gather the data shown by the Session Info dialog (mirrors pi's /session stats). */
 export async function loadSessionInfo(sessionFile: string, reader?: InfoSessionReader): Promise<SessionInfo | undefined> {
 	let manager: InfoSessionReader;
 	try {
@@ -157,26 +215,85 @@ export async function loadSessionInfo(sessionFile: string, reader?: InfoSessionR
 		return undefined;
 	}
 	const header = manager.getHeader();
+	let provider: string | undefined;
 	let model: string | undefined;
-	let messages = 0;
-	let tokens = 0;
-	let cost = 0;
+	let totalMessages = 0;
+	let userMessages = 0;
+	let assistantMessages = 0;
+	let toolCalls = 0;
+	let toolResults = 0;
+	const totals = createUsageBucket();
+	const breakdown = new Map<string, MutableUsageBucket>();
 	let updatedAt = header ? Date.parse(header.timestamp) : 0;
+	// 对齐 pi 1.10 /session（getSessionStats + getUsageCostBreakdown）：
+	// 汇总全部持久化条目（含被压缩掉的历史）的五类用量：assistant、toolResult、usage、compaction、branch_summary。
 	for (const entry of manager.getEntries()) {
 		updatedAt = Math.max(updatedAt, Date.parse(entry.timestamp));
-		if (entry.type === "model_change") model = entry.modelId;
+		if (entry.type === "model_change") {
+			provider = entry.provider;
+			model = entry.modelId;
+			continue;
+		}
+		if (entry.type === "usage") {
+			const key = entry.provider && entry.model ? `${entry.provider}/${entry.model}` : entry.model;
+			recordUsage(totals, breakdown, key, entry.usage as UsageLike | undefined);
+			continue;
+		}
+		if ((entry.type === "branch_summary" || entry.type === "compaction") && entry.usage) {
+			recordUsage(totals, breakdown, TOOLS_AND_SUMMARIES_KEY, entry.usage as UsageLike, true);
+			continue;
+		}
 		if (entry.type !== "message") continue;
-		const m = entry.message as { role: string; usage?: { input?: number; output?: number; cost?: { total?: number } } };
-		if (m.role === "user" || m.role === "assistant") messages++;
-		if (m.role === "assistant" && m.usage) {
-			tokens += (m.usage.input ?? 0) + (m.usage.output ?? 0);
-			cost += m.usage.cost?.total ?? 0;
+		totalMessages++;
+		const m = entry.message as {
+			role: string;
+			content?: unknown;
+			provider?: string;
+			model?: string;
+			responseModel?: string;
+			usage?: UsageLike;
+		};
+		if (m.role === "user") {
+			userMessages++;
+		} else if (m.role === "toolResult") {
+			toolResults++;
+			if (m.usage) recordUsage(totals, breakdown, TOOLS_AND_SUMMARIES_KEY, m.usage, true);
+		} else if (m.role === "assistant") {
+			assistantMessages++;
+			if (Array.isArray(m.content)) {
+				toolCalls += m.content.filter((c) => typeof c === "object" && c !== null && (c as { type?: unknown }).type === "toolCall").length;
+			}
+			const actualModel = m.responseModel ?? m.model;
+			const key = m.provider && actualModel ? `${m.provider}/${actualModel}` : actualModel;
+			recordUsage(totals, breakdown, key, m.usage);
 		}
 	}
+	const costBreakdown: SessionCostEntry[] = Array.from(breakdown, ([key, b]) => ({
+		key,
+		cost: b.cost,
+		tokens: b.input + b.output + b.cacheRead + b.cacheWrite,
+		...(b.isToolsAndSummaries ? { isToolsAndSummaries: true } : {}),
+	}))
+		.filter((entry) => entry.cost > 0 || entry.tokens > 0)
+		.sort((a, b) => b.cost - a.cost || b.tokens - a.tokens);
+	const totalTokens = totals.input + totals.output + totals.cacheRead + totals.cacheWrite;
 	const info: SessionInfo = {
-		messages,
-		tokens,
-		cost,
+		messages: totalMessages,
+		messageCounts: {
+			user: userMessages,
+			assistant: assistantMessages,
+			toolCalls,
+			toolResults,
+		},
+		tokens: totalTokens,
+		tokenTotals: {
+			input: totals.input,
+			output: totals.output,
+			cacheRead: totals.cacheRead,
+			cacheWrite: totals.cacheWrite,
+		},
+		cost: totals.cost,
+		...(costBreakdown.length > 0 ? { costBreakdown } : {}),
 		createdAt: header ? Date.parse(header.timestamp) : 0,
 		updatedAt,
 		path: sessionFile,
@@ -184,6 +301,7 @@ export async function loadSessionInfo(sessionFile: string, reader?: InfoSessionR
 	};
 	const name = manager.getSessionName();
 	if (name) info.name = name;
+	if (provider) info.provider = provider;
 	if (model) info.model = model;
 	// 工作目录（会话文件头里的 cwd）：执行 pi 命令的那个目录，会话列表里通常省略了它。
 	if (header?.cwd) info.cwd = header.cwd;
