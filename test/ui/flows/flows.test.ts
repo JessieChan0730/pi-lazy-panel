@@ -698,6 +698,131 @@ test("share Radius: a missing credential runs pi's sign-in (account → browser)
 	assert.equal(h.pendingCancel(), undefined, "the cancel hook is cleared once the sign-in ends");
 });
 
+test("share Radius: pi 1.11 browser sign-in accepts a pasted redirect URL in the input dialog", async () => {
+	const shares: unknown[] = [];
+	let pasted: string | undefined;
+	const h = fakeHost({
+		actions: {
+			radiusAuthenticated: async () => false,
+			shareSession: async (file, destination) => {
+				shares.push({ file, destination });
+				return { url: "https://pi.dev/session/#radius", destination: "radius" };
+			},
+			copyText: async () => {},
+			loginRadius: async (_method, interaction) => {
+				pasted = await interaction.prompt({
+					type: "manual_code",
+					message: "Continue in your browser. If the browser is on another machine, paste the final address from its address bar here:",
+					placeholder: "http://127.0.0.1:1456/oauth/callback",
+					signal: new AbortController().signal,
+				});
+			},
+		},
+	});
+
+	confirmShareSession(h.host);
+	h.menu().onSelect(2);
+	await flush();
+	h.menu().onSelect(0);
+	await flush();
+	const prompt = h.prompt();
+	assert.equal(prompt.title, t("dialog.radiusManualCodeTitle"));
+	assert.equal(prompt.placeholder, "http://127.0.0.1:1456/oauth/callback");
+	const redirect = "http://127.0.0.1:1456/oauth/callback?code=abc&state=x";
+	prompt.onSubmit(redirect);
+	await flush();
+	await flush();
+	assert.equal(pasted, redirect);
+	assert.deepEqual(shares, [{ file: "/tmp/s1.jsonl", destination: "radius" }]);
+	assert.equal(h.anyOpen(), false);
+});
+
+test("share Radius: when the browser callback wins, aborting pi's manual_code prompt closes the box without cancelling the sign-in", async () => {
+	const shares: unknown[] = [];
+	const manualAbort = new AbortController();
+	let finishCallback: (() => void) | undefined;
+	let interactionSignalAborted: boolean | undefined;
+	const h = fakeHost({
+		actions: {
+			radiusAuthenticated: async () => false,
+			shareSession: async (file, destination) => {
+				shares.push({ file, destination });
+				return { url: "https://pi.dev/session/#radius", destination: "radius" };
+			},
+			copyText: async () => {},
+			loginRadius: async (_method, interaction) => {
+				const manual = interaction.prompt({
+					type: "manual_code",
+					message: "Continue in your browser.",
+					placeholder: "http://127.0.0.1:1456/oauth/callback",
+					signal: manualAbort.signal,
+				});
+				manual.catch(() => {});
+				await new Promise<void>((resolve) => {
+					finishCallback = resolve;
+				});
+				// pi aborts the raced manual prompt once the callback delivers the code.
+				manualAbort.abort();
+				await manual.catch(() => {});
+				interactionSignalAborted = interaction.signal.aborted;
+			},
+		},
+	});
+
+	confirmShareSession(h.host);
+	h.menu().onSelect(2);
+	await flush();
+	h.menu().onSelect(0);
+	await flush();
+	assert.ok(h.anyOpen(), "the manual redirect input is open while the browser is waiting");
+	finishCallback?.();
+	await flush();
+	await flush();
+	assert.equal(h.anyOpen(), false, "the box closes when the callback wins");
+	assert.equal(interactionSignalAborted, false, "the login is not aborted by the raced prompt's signal");
+	assert.deepEqual(shares, [{ file: "/tmp/s1.jsonl", destination: "radius" }]);
+	assert.ok(h.statuses.includes(t("status.radiusSignedIn")), h.statuses.join(","));
+});
+
+test("share Radius: Esc in the manual_code prompt cancels the whole sign-in and shares nothing", async () => {
+	const shares: unknown[] = [];
+	let aborted = false;
+	const h = fakeHost({
+		actions: {
+			radiusAuthenticated: async () => false,
+			shareSession: async (file, destination) => {
+				shares.push({ file, destination });
+				return { url: "https://pi.dev/session/#radius", destination: "radius" };
+			},
+			copyText: async () => {},
+			loginRadius: async (_method, interaction) => {
+				interaction.signal.addEventListener("abort", () => {
+					aborted = true;
+				}, { once: true });
+				await interaction.prompt({
+					type: "manual_code",
+					message: "Continue in your browser.",
+					placeholder: "http://127.0.0.1:1456/oauth/callback",
+					signal: new AbortController().signal,
+				});
+			},
+		},
+	});
+
+	confirmShareSession(h.host);
+	h.menu().onSelect(2);
+	await flush();
+	h.menu().onSelect(0);
+	await flush();
+	h.prompt().onCancel();
+	await flush();
+	await flush();
+	assert.equal(aborted, true);
+	assert.equal(h.anyOpen(), false);
+	assert.ok(h.statuses.includes(t("status.radiusLoginCancelled")), h.statuses.join(","));
+	assert.deepEqual(shares, []);
+});
+
 test("share Radius: the browser link stays in the footer when the clipboard fails; cancelling does not share", async () => {
 	const shares: unknown[] = [];
 	const h = fakeHost({

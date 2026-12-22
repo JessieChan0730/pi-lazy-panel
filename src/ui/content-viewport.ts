@@ -19,7 +19,7 @@ import { matchesTokens, parseSearchQuery, searchTokens } from "../data/search.ts
 import { currentLocale, type Locale } from "../i18n/index.ts";
 import type { ContentBlock } from "../types.ts";
 import { clamp, indicesWhere } from "../utils/indices.ts";
-import { applyContentHighlight, type ContentLayout, layoutContent, maxScroll } from "./panes/content-pane.ts";
+import { applyContentHighlight, type ContentLayout, type ContentLayoutOptions, layoutContent, maxScroll } from "./panes/content-pane.ts";
 import type { PanelState } from "./state.ts";
 
 export interface ContentViewportOptions {
@@ -28,6 +28,8 @@ export interface ContentViewportOptions {
 	state: PanelState;
 	/** The scroll position or the highlight changed; the panel re-renders. */
 	onChange: () => void;
+	/** Markdown link rendering options (pi's `markdown.showLinkUrls` and file-link resolution). */
+	markdown?: ContentLayoutOptions;
 }
 
 export class ContentViewport {
@@ -99,7 +101,7 @@ export class ContentViewport {
 		const locale = currentLocale();
 		const c = this.baseCache;
 		if (c && c.blocks === this._blocks && c.inner === inner && c.locale === locale) return c.layout;
-		const layout = layoutContent(this._blocks, inner, this.o.theme);
+		const layout = layoutContent(this._blocks, inner, this.o.theme, undefined, this.o.markdown);
 		this.baseCache = { blocks: this._blocks, inner, locale, layout };
 		this.viewCache = undefined;
 		return layout;

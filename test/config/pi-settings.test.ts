@@ -48,6 +48,15 @@ test("loadPiSettings reads branchSummary.skipPrompt from the global and project 
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ treeFilterMode: "bogus" }));
 	assert.equal(loadPiSettings(cwd, agentDir, false).treeFilter, "default");
 
+	// markdown.showLinkUrls (pi 1.11): default false, global true, project false wins when trusted
+	assert.equal(DEFAULT_PI_SETTINGS.showLinkUrls, false);
+	assert.equal(loadPiSettings(cwd, agentDir).showLinkUrls, false);
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ markdown: { showLinkUrls: true } }));
+	assert.equal(loadPiSettings(cwd, agentDir).showLinkUrls, true);
+	writeFileSync(join(cwd, ".pi", "settings.json"), JSON.stringify({ markdown: { showLinkUrls: false } }));
+	assert.equal(loadPiSettings(cwd, agentDir, true).showLinkUrls, false);
+	assert.equal(loadPiSettings(cwd, agentDir, false).showLinkUrls, true);
+
 	// a broken file never throws: pi's loader keeps the other scope and reports the error elsewhere
 	writeFileSync(join(agentDir, "settings.json"), "{ not json");
 	assert.equal(loadPiSettings(cwd, agentDir, true).skipBranchSummaryPrompt, false);

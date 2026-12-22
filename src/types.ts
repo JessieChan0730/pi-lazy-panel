@@ -280,6 +280,8 @@ export interface ContentBlock {
 	timestamp: number;
 	/** Raw markdown to render. */
 	markdown: string;
+	/** Session working directory, for resolving relative file links in the markdown. */
+	cwd?: string;
 }
 
 /** A user message the `/fork` selector can fork before (entry id + one-line preview). */

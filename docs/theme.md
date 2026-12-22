@@ -80,7 +80,10 @@ pi 自己的界面里同样看不清——这不是面板的问题，面板只�
 | 搜索命中（当前匹配） | 同上反色 + 加粗（见 `ui/search-highlight.ts`） |
 
 pi 的 `Markdown` 组件内部用 `getMarkdownTheme()`，那也是一份读 live proxy 的闭包，所以正文的
-标题 / 链接 / 代码块颜色跟着主题走，不需要面板做任何事。
+标题 / 链接 / 代码块颜色跟着主题走，不需要面板做任何事。面板在它外面包一层
+`ui/markdown-theme.ts`，补上 pi 1.11 的 `markdown.showLinkUrls` 设置和文件链接解析：
+相对路径按会话 cwd（changelog / 提示词预览按当前 cwd）解析，存在的文件才画成可点击的
+`file://` 链接，不存在的目标按 pi-tui 的规则退回纯文本。
 
 ## 为什么不做面板专属主题
 

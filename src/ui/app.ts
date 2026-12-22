@@ -140,6 +140,14 @@ export interface LazyPanelOptions {
 	version?: string;
 	/** pi's `branchSummary.skipPrompt`: TREE Enter restores without asking (no summary). */
 	skipSummaryPrompt?: boolean;
+	/** pi's `markdown.showLinkUrls`: Markdown in the panel prints link targets like pi's own renderer. */
+	showLinkUrls?: boolean;
+	/**
+	 * Markdown link resolver injected by the entry point (data layer): resolves a
+	 * link href against a session cwd and returns a terminal-openable URL, or
+	 * undefined for a target that points nowhere.
+	 */
+	resolveLink?: (href: string, cwd: string) => string | undefined;
 	/**
 	 * File of the session pi currently has open. On the first load the SESSIONS
 	 * cursor starts on it (a brand-new session is not listed yet, so the cursor
@@ -267,7 +275,20 @@ export class LazyPanel implements Component, Focusable {
 		this.bindings = compileKeymap(this.keymap);
 		this.keys = new KeySequencer(this.bindings, () => this.o.requestRender());
 		this.treeView = new TreeView(this.state);
-		this.contentViewport = new ContentViewport({ theme: o.theme, state: this.state, onChange: () => this.o.requestRender() });
+		const markdownLink = o.resolveLink && o.currentProjectCwd
+			? (href: string) => o.resolveLink!(href, o.currentProjectCwd!)
+			: undefined;
+		const markdown = {
+			...(o.showLinkUrls ? { showLinkUrls: true } : {}),
+			...(o.resolveLink ? { resolveLink: o.resolveLink } : {}),
+			...(o.currentProjectCwd ? { fallbackCwd: o.currentProjectCwd } : {}),
+		};
+		this.contentViewport = new ContentViewport({
+			theme: o.theme,
+			state: this.state,
+			onChange: () => this.o.requestRender(),
+			markdown,
+		});
 		this.ratio = o.leftColumnRatio ?? LEFT_COLUMN_RATIO;
 		this.status = o.status;
 		this.locateSessionFile = o.currentSessionFile;
@@ -336,10 +357,16 @@ export class LazyPanel implements Component, Focusable {
 			requestRender: () => this.o.requestRender(),
 		});
 		this.infoDialog = new SessionInfoDialog({ theme: o.theme });
-		this.usageDialog = new ContextUsageDialog({ theme: o.theme });
+		this.usageDialog = new ContextUsageDialog({
+			theme: o.theme,
+			...(o.showLinkUrls ? { showLinkUrls: true } : {}),
+			...(markdownLink ? { resolveLink: markdownLink } : {}),
+		});
 		this.changelog = new ChangelogController({
 			theme: o.theme,
 			state: this.state,
+			...(o.showLinkUrls ? { showLinkUrls: true } : {}),
+			...(markdownLink ? { resolveLink: markdownLink } : {}),
 			...(o.data.loadChangelog ? { loadChangelog: o.data.loadChangelog } : {}),
 			isDisposed: () => this.disposed,
 			isCloseKey: (data) => this.isAction(data, "global", "changelog"),

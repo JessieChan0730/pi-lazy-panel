@@ -22,13 +22,14 @@
  * changelog 弹窗：顶部标签栏切换 pi 与本插件的更新日志，各自缓存渲染结果和滚动位置；内容由面板通过 DataSource 加载。
  */
 
-import { getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Markdown, visibleWidth } from "@earendil-works/pi-tui";
 import { CHANGELOG_SOURCES, PLUGIN_RELEASES_URL, SPINNER_FRAMES } from "../../constants.ts";
 import { matchesKeyId } from "../../config/keys.ts";
 import { t } from "../../i18n/index.ts";
 import type { ChangelogSource, KeyHint } from "../../types.ts";
 import { boxCell, boxContains, centeredRect, frame, FRAME_DIVIDER, overlayCentered, type BoxRect } from "../frame.ts";
+import { panelMarkdownTheme } from "../markdown-theme.ts";
 import { DIALOG_CLOSE_KEYS, dialogHeader } from "./dialog-header.ts";
 
 /** Title on the top border (pi's own heading for /changelog, localised). */
@@ -70,6 +71,10 @@ export interface ChangelogDialogOptions {
 	onClose: () => void;
 	/** Called when the user switches to another changelog tab (keyboard or mouse click). */
 	onSelectSource?: (source: ChangelogSource) => void;
+	/** pi's `markdown.showLinkUrls`. */
+	showLinkUrls?: boolean;
+	/** Resolves markdown link hrefs against the session cwd. */
+	resolveLink?: (href: string) => string | undefined;
 }
 
 /** Column range of one rendered tab on row 0, kept in sync with `renderTabs()` for mouse hits. */
@@ -246,7 +251,15 @@ export class ChangelogDialog {
 		const markdown = this.resolvedMarkdown(source);
 		const cached = this.cache[source];
 		if (cached?.width === width && cached.markdown === markdown) return cached.lines;
-		const md = new Markdown(markdown, 1, 0, getMarkdownTheme());
+		const md = new Markdown(
+			markdown,
+			1,
+			0,
+			panelMarkdownTheme({
+				...(this.o.showLinkUrls ? { showLinkUrls: true } : {}),
+				...(this.o.resolveLink ? { resolveLink: this.o.resolveLink } : {}),
+			}),
+		);
 		const lines = md.render(width);
 		this.cache[source] = { width, markdown, lines };
 		return lines;

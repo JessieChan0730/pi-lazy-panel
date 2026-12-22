@@ -10,7 +10,9 @@ import { type ExtensionCommandContext, SessionManager, type SessionEntry } from 
 import type { ContentBlock, ForkPoint, SessionCostEntry, SessionInfo } from "../types.ts";
 import { normalizeNewlines, singleLine } from "../utils/format.ts";
 
-export type BranchSessionReader = Pick<ExtensionCommandContext["sessionManager"], "getBranch" | "getEntries" | "getLeafId">;
+export type BranchSessionReader = Pick<ExtensionCommandContext["sessionManager"], "getBranch" | "getEntries" | "getLeafId"> & Partial<
+	Pick<ExtensionCommandContext["sessionManager"], "getCwd">
+>;
 
 export interface LoadContentOptions {
 	sessionFile: string;
@@ -23,17 +25,19 @@ export interface LoadContentOptions {
 export async function loadContent(options: LoadContentOptions): Promise<ContentBlock[]> {
 	const manager = options.manager ?? SessionManager.open(options.sessionFile);
 	const branch = manager.getBranch(options.leafEntryId ?? resolveContentLeaf(manager));
+	const cwd = manager.getCwd?.();
 	const blocks: ContentBlock[] = [];
 	for (const entry of branch) {
 		if (entry.type !== "message") continue;
 		const m = entry.message;
 		const timestamp = Date.parse(entry.timestamp);
+		const where = cwd ? { cwd } : {};
 		if (m.role === "user") {
 			const markdown = partsToMarkdown(m.content);
-			if (markdown) blocks.push({ entryId: entry.id, role: "user", timestamp, markdown });
+			if (markdown) blocks.push({ entryId: entry.id, role: "user", timestamp, markdown, ...where });
 		} else if (m.role === "assistant") {
 			const markdown = assistantToMarkdown(m.content);
-			if (markdown) blocks.push({ entryId: entry.id, role: "assistant", timestamp, markdown });
+			if (markdown) blocks.push({ entryId: entry.id, role: "assistant", timestamp, markdown, ...where });
 		}
 	}
 	return blocks;

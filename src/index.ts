@@ -42,6 +42,7 @@ import { COMMAND_NAME } from "./constants.ts";
 import { loadChangelog, loadPluginChangelog } from "./data/changelog.ts";
 import { loadContent, loadForkPoints, loadSessionInfo } from "./data/content.ts";
 import { loadContextUsage } from "./data/context-usage.ts";
+import { resolveMarkdownLink } from "./data/links.ts";
 import { initI18n, t } from "./i18n/index.ts";
 import { filterSessions, listArchivedSessions as loadArchivedSessions, listSessions, sortSessions } from "./data/sessions.ts";
 import { createSessionCache } from "./data/session-cache.ts";
@@ -278,6 +279,8 @@ async function openPanel(
 					},
 				},
 				skipSummaryPrompt: piSettings.skipBranchSummaryPrompt,
+				showLinkUrls: piSettings.showLinkUrls,
+				resolveLink: resolveMarkdownLink,
 				// 打开时 SESSIONS 光标落到 pi 当前打开的会话上；新会话没有文件 / 还没列出时留在第一行。
 				...(currentFile ? { currentSessionFile: currentFile } : {}),
 				// 配置文件有问题时在底部提示，但不阻止面板打开。

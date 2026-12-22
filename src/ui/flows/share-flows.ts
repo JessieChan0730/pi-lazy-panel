@@ -29,6 +29,7 @@ import {
 	radiusLoginMethods,
 	radiusLoginMethodTitle,
 	radiusLoginTitle,
+	radiusManualCodeTitle,
 	radiusNoticeHints,
 	radiusPromptHints,
 } from "../widgets/radius-login-dialog.ts";
@@ -236,15 +237,28 @@ function promptRadiusLogin(host: FlowHost, prompt: RadiusLoginPrompt, controller
 			return;
 		}
 		let settled = false;
-		const cancel = (): void => {
+		const cleanup = (): void => {
+			prompt.signal?.removeEventListener("abort", onPromptAbort);
+			controller.signal.removeEventListener("abort", onLoginAbort);
+		};
+		/**
+		 * `abortLogin` = 用户按 Esc / 取消：连同整次登录一起中止。
+		 * pi 的 `manual_code` 提示和浏览器回调是竞速的：回调先到时它只会 abort 这条提示的
+		 * `prompt.signal`，这时只关掉输入框、让登录继续走回调结果，绝不能中止 controller。
+		 */
+		const cancel = (abortLogin: boolean): void => {
 			if (settled) return;
 			settled = true;
+			cleanup();
 			host.closeDialogs();
-			controller.abort();
+			if (abortLogin) controller.abort();
 			reject(new Error("Login cancelled"));
 		};
+		const onPromptAbort = (): void => cancel(false);
+		const onLoginAbort = (): void => cancel(false);
 		// 某些 pi 流程会用它自己的 signal 取消一个已被别的事件解决掉的提示。
-		prompt.signal?.addEventListener("abort", cancel, { once: true });
+		prompt.signal?.addEventListener("abort", onPromptAbort, { once: true });
+		controller.signal.addEventListener("abort", onLoginAbort, { once: true });
 		if (prompt.type === "select") {
 			const options = prompt.options ?? [];
 			// pi 的选项文案带括号说明（"(recommended)" 等），面板用自己的译文；不认识的 id 照旧用 pi 的。
@@ -259,30 +273,38 @@ function promptRadiusLogin(host: FlowHost, prompt: RadiusLoginPrompt, controller
 					if (settled) return;
 					const option = options[i];
 					if (!option) {
-						cancel();
+						cancel(true);
 						return;
 					}
 					settled = true;
+					cleanup();
 					host.closeDialogs();
 					resolve(option.id);
 				},
-				onCancel: cancel,
+				onCancel: () => cancel(true),
 			});
 			return;
 		}
+		const title =
+			prompt.type === "secret"
+				? radiusApiKeyTitle()
+				: prompt.type === "manual_code"
+					? radiusManualCodeTitle()
+					: prompt.message;
 		host.openPrompt("share", {
-			// pi 的 API Key 提示是英文原文（"Enter Radius API key"），面板用自己的译文。
-			title: prompt.type === "secret" ? radiusApiKeyTitle() : prompt.message,
+			// pi 的 API Key / 重定向地址提示是英文原文，面板用自己的译文。
+			title,
 			...(prompt.placeholder ? { placeholder: prompt.placeholder } : {}),
 			hints: radiusPromptHints(),
 			...(prompt.type === "secret" ? { validate: (value: string) => (value.trim() ? undefined : t("status.radiusApiKeyRequired")) } : {}),
 			onSubmit: (value) => {
 				if (settled) return;
 				settled = true;
+				cleanup();
 				host.closeDialogs();
 				resolve(value);
 			},
-			onCancel: cancel,
+			onCancel: () => cancel(true),
 		});
 	});
 }
