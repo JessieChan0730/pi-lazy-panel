@@ -15,11 +15,11 @@ The pi-related packages are `devDependencies`, so they are **not** installed aut
 
 ```bash
 npm install            # install dependencies (pi packages included) and set up git hooks
-npm run dev            # load the plugin temporarily via pi -e ./src/index.ts, without writing config
+npm run dev            # load the plugin temporarily via pi -e ./index.ts, without writing config
 npm run install:pi     # pi install . registers this directory into pi (once only)
 ```
 
-After `install:pi`, edit code and run `/reload` inside pi to pick up the latest — there is no build step, pi loads `src/index.ts` directly.
+After `install:pi`, edit code and run `/reload` inside pi to pick up the latest — there is no build step, pi loads `index.ts` directly.
 
 ## Project layout
 
@@ -79,8 +79,8 @@ npm test               # unit tests
 npm run i18n:check     # English/Chinese copy alignment
 ```
 
-- Run a single test file: `node --import tsx --test test/ui.test.ts`
-- Filter by name: `node --import tsx --test --test-name-pattern="frame" test/ui.test.ts`
+- Run a single test file: `node --import tsx --test test/ui/ui.test.ts`
+- Filter by name: `node --import tsx --test --test-name-pattern="frame" test/ui/ui.test.ts`
 
 Run all four before you push — the `pre-push` hook runs the same suite (six checks total) and will reject a push if any fails. Don't bypass it with `--no-verify`.
 
