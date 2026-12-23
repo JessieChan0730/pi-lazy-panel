@@ -16,7 +16,7 @@ Press `,` (or run `/lazy-panel settings`) for the built-in **settings page**: Ge
 
 ## Preview
 
-![pi-lazy-panel preview](https://raw.githubusercontent.com/JessieChan0730/pi-lazy-panel/HEAD/assets/readme/preview-en.png)
+![pi-lazy-panel preview](https://raw.githubusercontent.com/JessieChan0730/pi-lazy-panel/HEAD/assets/readme/demo.gif)
 
 ## Features
 
