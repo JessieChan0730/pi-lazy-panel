@@ -1,5 +1,7 @@
 **English** | [中文](./README.zh.md)
 
+# pi-lazy-panel
+
 ## Introduction
 
 pi-lazy-panel is a panel for managing [pi](https://pi.dev) sessions and session trees, offering a lazygit-style workflow and TUI look. Once installed, run `/lazy-panel` — or press the `alt+l` shortcut it registers in pi — to open a full-terminal three-pane interface:
@@ -8,27 +10,25 @@ pi-lazy-panel is a panel for managing [pi](https://pi.dev) sessions and session 
 - Bottom-left **TREE**: the conversation tree of the selected session (mirrors `/tree`, switches automatically with the selection above)
 - Right **CONTENT**: the conversation detail of the selected node, rendered with pi's native Markdown, distinguishing "me" from "AI"
 
-The everyday session operations (new / resume / fork / clone / rename / delete / compact / export / import / share / copy) are all condensed into single-key shortcuts — no mouse required.
+Everyday session operations (new / resume / fork / clone / rename / delete / compact / export / import / share / copy / pin / archive / context usage) are all condensed into single-key shortcuts — no mouse required.
 
-Press `,` for the built-in **settings page**: General (language, default scope, default sort), Layout (how wide the left column is), Keybindings (per scope, recorded by pressing the keys you want; the pi-level open shortcut sits at the top of this page) and Theme (switches pi's own theme). Every edit takes effect at once and is written back to `~/.pi/agent/lazy-panel.json` — no hand-editing JSON.
+Press `,` (or run `/lazy-panel settings`) for the built-in **settings page**: General (language, default scope, default sort), Layout (how wide the left column is), Keybindings (per scope, recorded by pressing the keys you want; the pi-level open shortcut sits at the top of this page) and Theme (switches pi's own theme). Every edit takes effect at once and is written back to `~/.pi/agent/lazy-panel.json` — no hand-editing JSON.
 
 ## Preview
 
-![pi-lazy-panel preview](https://raw.githubusercontent.com/JessieChan0730/pi-lazy-panel/HEAD/assets/readme/preview-en.png)
+![pi-lazy-panel preview](https://raw.githubusercontent.com/JessieChan0730/pi-lazy-panel/HEAD/assets/readme/demo.gif)
 
 ## Features
 
-1. Pure keyboard flow — most operations take a single key (hjkl to move, `d` to delete, `r` to rename, à la lazygit)
-2. Three linked panes: SESSIONS → TREE → CONTENT cascade-refresh as the cursor moves
-3. Full coverage of the session commands: resume / new / fork / clone / rename / delete / compact / export / import / share / copy
-4. Session-tree navigation: restore to any node, choosing "No summary / Summarize / Summarize with custom prompt" for the abandoned branch
-5. lazygit-style search: `/` jumps in place, `n` / `N` cycle, with `name:` `model:` `path:` `tag:` `role:` `after:` `before:` qualifiers
-6. Theme follows pi automatically — the settings page switches pi's own theme, both the built-in ones and custom ones under `~/.pi/agent/themes/`
-7. Bilingual — English and Chinese (follows the system language, overridable in the config)
-8. Fully customizable keybindings: rebind any action in the settings page or in `~/.pi/agent/lazy-panel.json`
-9. Light mouse support (wheel to scroll, click to focus, double-click to enter / fold)
-10. Built-in settings page (`,`): General / Layout / Keybindings / Theme edited in place — key bindings are recorded by pressing the keys, conflicts are caught before they are written, and each edit is saved as you make it
-11. A global shortcut: installing the plugin registers `alt+l` in pi, so the panel opens without typing `/lazy-panel` (change or disable it with `openShortcut` in the config)
+1. **Pure keyboard flow** — most operations take a single key (`h`/`j`/`k`/`l` and arrow keys to navigate, `d` to delete, `r` to rename, à la lazygit); `?` lists commands for the current pane and lets you run the selected one directly with `Enter`
+2. **Three linked panes** — SESSIONS → TREE → CONTENT cascade-refresh as the cursor moves
+3. **Full session command coverage** — resume / new / fork / clone / rename / delete (including batch delete and force-deleting an idle current session) / compact / export / import / share / copy
+4. **Organization & safety** — pin sessions to the top (`p`), multi-select (`Space`), non-destructive archiving with a cross-directory archive manager (`x` / `X`), live cross-terminal running indicators, and confirmation before switching away from an active conversation
+5. **Session-tree navigation** — collapsible outline (`z`), five filter modes (`f`), full-tree dialog (`a`), node labels and timestamps (`L` / `T`), and restore to any node choosing "No summary / Summarize / Summarize with custom prompt"
+6. **Context usage & changelogs** — inspect context-window usage by category and preview/copy prompts (`u`), plus a tabbed changelog viewer for both `pi` and `pi-lazy-panel` (`@`)
+7. **lazygit-style search** — `/` jumps in place, `n` / `N` cycle matches, with `name:` `model:` `path:` `tag:` `role:` `after:` `before:` qualifiers
+8. **Built-in settings page (`,` or `/lazy-panel settings`)** — edit General / Layout / Keybindings / Theme in place; keybindings are recorded by pressing keys with collision checks, Theme switches pi's built-in and `~/.pi/agent/themes/` custom themes, and each edit is saved immediately
+9. **Bilingual, customizable & ready out of the box** — English and Chinese (follows system language), full keybinding overrides in `~/.pi/agent/lazy-panel.json`, light mouse support (wheel, click, double-click), and a pi-level global shortcut (`alt+l` by default, configurable via `openShortcut`)
 
 ## Quick start
 
@@ -42,7 +42,17 @@ pi install npm:pi-lazy-panel
 pi install git:github.com/JessieChan0730/pi-lazy-panel
 ```
 
-After installing, run `/lazy-panel` (or press `alt+l`) inside pi to open the panel; `?` shows all shortcuts for the current pane, and `,` opens the settings page.
+After installing, run `/lazy-panel` (or press `alt+l`) inside pi to open the panel; `?` shows all shortcuts for the current pane, and `,` (or `/lazy-panel settings`) opens the settings page.
+
+To uninstall:
+
+```bash
+# npm
+pi remove npm:pi-lazy-panel
+
+# GitHub
+pi remove git:github.com/JessieChan0730/pi-lazy-panel
+```
 
 After an update, pi shows what changed on its next launch for npm installs. Git installs do not include the changelog; see [GitHub Releases](https://github.com/JessieChan0730/pi-lazy-panel/releases) instead.
 
@@ -54,6 +64,7 @@ The pi-related packages are `devDependencies`, so you must install dependencies 
 npm install            # install dependencies (pi packages included; not installed automatically by default)
 npm run dev            # load the plugin temporarily via pi -e ./index.ts, without writing config
 npm run install:pi     # pi install . registers this directory into pi (once only); after editing code, run /reload in pi to pick up the latest
+npm run uninstall:pi   # pi remove . unregisters this directory from pi
 ```
 
 If an npm installation is also present, disable its extension with `pi config` while testing the local copy, or remove it with `pi remove npm:pi-lazy-panel`. Reload or restart pi afterward. If multiple copies are enabled, the open shortcut resolves its own entry's actual command name (`/lazy-panel` or `/lazy-panel:N`) at keypress time. Pi still gives a shared shortcut to the last-loaded extension; unresolved or ambiguous matches show a warning instead of sending an invalid command.
@@ -109,9 +120,9 @@ The config file lives at `~/.pi/agent/lazy-panel.json`. Every field is optional 
 
 The settings page (`,`) edits this same file: it patches only the fields you changed, leaves the rest of the file — including its indentation and line endings — as it was, and merges unrelated changes made in another window (a conflict on the same field stops the write and offers a retry).
 
-## Roadmap
+## Roadmap & known issues
 
-0.2.0 adds the settings panel; the 0.2.x line is for fixes, polish and code cleanups rather than new features.
+Ongoing work focuses on keeping up with new pi releases, polish, and bug fixes.
 
 Two display quirks are known and still open: closing `?` and switching panes right away can leave a one-frame ghost, and in pi's regular (main-screen) TUI mode a long session can clip the panel's top rows — `pi --tui-mode fullscreen` (or `"tuiMode": "fullscreen"` in pi's `settings.json`) avoids the latter.
 

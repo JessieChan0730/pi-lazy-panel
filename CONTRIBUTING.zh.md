@@ -15,11 +15,11 @@ pi 相关的包是 `devDependencies`，**默认不会自动安装**——克隆�
 
 ```bash
 npm install            # 安装依赖（含 pi 相关包）并装好 git 钩子
-npm run dev            # 用 pi -e ./src/index.ts 临时加载插件，不写配置
+npm run dev            # 用 pi -e ./index.ts 临时加载插件，不写配置
 npm run install:pi     # pi install . 把本目录注册进 pi（只需一次）
 ```
 
-执行 `install:pi` 后，改完代码在 pi 里输入 `/reload` 即为最新——没有构建步骤，pi 直接加载 `src/index.ts`。
+执行 `install:pi` 后，改完代码在 pi 里输入 `/reload` 即为最新——没有构建步骤，pi 直接加载包根 `index.ts`。
 
 ## 项目结构
 
@@ -79,8 +79,8 @@ npm test               # 单元测试
 npm run i18n:check     # 中英文案对齐
 ```
 
-- 运行单个测试文件：`node --import tsx --test test/ui.test.ts`
-- 按名称过滤：`node --import tsx --test --test-name-pattern="frame" test/ui.test.ts`
+- 运行单个测试文件：`node --import tsx --test test/ui/ui.test.ts`
+- 按名称过滤：`node --import tsx --test --test-name-pattern="frame" test/ui/ui.test.ts`
 
 推送前把这四项都跑一遍——`pre-push` 钩子会跑同一套检查（共六项），任何一项失败就拒绝 push。不要用 `--no-verify` 绕过。
 
