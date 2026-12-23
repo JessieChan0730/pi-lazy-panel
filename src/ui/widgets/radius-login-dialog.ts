@@ -38,6 +38,11 @@ export function radiusLoginTitle(): string {
 	return t("dialog.radiusLoginTitle");
 }
 
+/** Title of the input box for a pasted OAuth redirect URL (pi's `manual_code` prompt). */
+export function radiusManualCodeTitle(): string {
+	return t("dialog.radiusManualCodeTitle");
+}
+
 /** Sign-in choices, top to bottom. */
 export function radiusLoginMethods(): ReadonlyArray<{ method: RadiusLoginMethod; label: string }> {
 	return [

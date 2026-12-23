@@ -24,6 +24,10 @@ export interface ChangelogControllerOptions {
 	clearStatus: () => void;
 	setStatus: (text: string | undefined, tone?: StatusTone) => void;
 	requestRender: () => void;
+	/** pi's `markdown.showLinkUrls`. */
+	showLinkUrls?: boolean;
+	/** Resolves markdown link hrefs against the session cwd. */
+	resolveLink?: (href: string) => string | undefined;
 }
 
 export class ChangelogController {
@@ -44,6 +48,8 @@ export class ChangelogController {
 			onSelectSource: (source) => {
 				void this.loadSource(source);
 			},
+			...(o.showLinkUrls ? { showLinkUrls: true } : {}),
+			...(o.resolveLink ? { resolveLink: o.resolveLink } : {}),
 		});
 	}
 

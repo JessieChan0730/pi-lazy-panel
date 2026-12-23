@@ -349,6 +349,7 @@
     "radiusAccountSignOut": "Sign out of Radius",
     "radiusLoginTitle": "Radius sign-in",
     "radiusApiKeyTitle": "Radius API key",
+    "radiusManualCodeTitle": "Paste the redirect URL",
     "radiusLoginAccount": "Sign in with an account",
     "radiusLoginApiKey": "Sign in with an API key",
     "radiusLoginMethodTitle": "Choose how to sign in to Radius",

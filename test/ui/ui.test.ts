@@ -24,6 +24,7 @@ import { hitTest, listVisibleRows, panelGeometry } from "../../src/ui/mouse.ts";
 import { renderSessionsPane, scrollOffset, sessionAtLine, sessionFirstLine, sessionLineCount, sessionsMeta } from "../../src/ui/panes/sessions-pane.ts";
 import { renderTreePane, treeMeta } from "../../src/ui/panes/tree-pane.ts";
 import { contentMeta, layoutContent, renderContentPane, scrollPercent } from "../../src/ui/panes/content-pane.ts";
+import { panelMarkdownTheme } from "../../src/ui/markdown-theme.ts";
 import { ContentViewport } from "../../src/ui/content-viewport.ts";
 import { TreeView } from "../../src/ui/tree-view.ts";
 import { createInitialState } from "../../src/ui/state.ts";
@@ -537,6 +538,33 @@ test("layoutContent keeps the message box square for CJK headers (你 / AI助手
 	} finally {
 		initI18n("en");
 	}
+});
+
+test("panelMarkdownTheme follows pi's showLinkUrls and resolveLink options", () => {
+	const base = panelMarkdownTheme();
+	assert.equal(base.showLinkUrls, undefined);
+	assert.equal(base.resolveLink, undefined);
+	const themed = panelMarkdownTheme({ showLinkUrls: true, resolveLink: (href) => `open:${href}` });
+	assert.equal(themed.showLinkUrls, true);
+	assert.equal(themed.resolveLink?.("note.ts"), "open:note.ts");
+	assert.equal(typeof themed.heading, "function");
+});
+
+test("layoutContent resolves markdown links against the block's cwd (or the panel fallback)", () => {
+	const seen: Array<[string, string]> = [];
+	const blocks: ContentBlock[] = [
+		{ entryId: "u", role: "user", timestamp: 0, markdown: "[note](note.ts)", cwd: "/session" },
+		{ entryId: "a", role: "assistant", timestamp: 0, markdown: "[doc](doc.md)" },
+	];
+	layoutContent(blocks, 50, plainTheme as never, undefined, {
+		showLinkUrls: true,
+		fallbackCwd: "/panel",
+		resolveLink: (href, cwd) => {
+			seen.push([href, cwd]);
+			return `file://${cwd}/${href}`;
+		},
+	});
+	assert.deepEqual(seen, [["note.ts", "/session"], ["doc.md", "/panel"]]);
 });
 
 test("TreeDialog search row: idle hint, live query reports, Esc keeps the query and hands the keys back, Enter means nothing", () => {

@@ -7,10 +7,11 @@
  * only reads the files (it takes the lock briefly and writes nothing). Only
  * this module should know about pi's settings file.
  *
- * 目前用到三项：`branchSummary.skipPrompt`（为 true 时 pi 内置 /tree 不问 No summary /
+ * 目前用到四项：`branchSummary.skipPrompt`（为 true 时 pi 内置 /tree 不问 No summary /
  * Summarize，直接不做摘要；面板的 TREE Enter 照做）、`treeFilterMode`（内置 /tree 打开时的
- * 默认过滤，面板的 TREE 以它作为初始过滤）和 `sessionShareDestination`（面板 S 菜单的初始光标：
- * auto / gist / radius，仍由用户确认）。读不到就按 pi 的默认值来。
+ * 默认过滤，面板的 TREE 以它作为初始过滤）、`sessionShareDestination`（面板 S 菜单的初始光标：
+ * auto / gist / radius，仍由用户确认）和 `markdown.showLinkUrls`（面板里所有 Markdown 正文
+ * 和 pi 自己的渲染一样，在可点击链接后附上链接地址）。读不到就按 pi 的默认值来。
  */
 
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -23,10 +24,17 @@ export interface PiSettings {
 	treeFilter: TreeFilter;
 	/** `sessionShareDestination` (pi 1.3.0): the initial cursor of the panel's `S` menu. */
 	shareDestination: SessionShareDestination;
+	/** `markdown.showLinkUrls` (pi 1.11.0): print link targets next to clickable links, as pi's Markdown does. */
+	showLinkUrls: boolean;
 }
 
 /** pi's defaults, used when the settings cannot be read. */
-export const DEFAULT_PI_SETTINGS: PiSettings = { skipBranchSummaryPrompt: false, treeFilter: "default", shareDestination: "auto" };
+export const DEFAULT_PI_SETTINGS: PiSettings = {
+	skipBranchSummaryPrompt: false,
+	treeFilter: "default",
+	shareDestination: "auto",
+	showLinkUrls: false,
+};
 
 /** Valid `sessionShareDestination` values (anything else falls back to pi's `auto`). */
 const SHARE_DESTINATIONS: readonly string[] = ["auto", "gist", "radius"];
@@ -66,6 +74,7 @@ export function loadPiSettings(cwd: string, agentDir: string, projectTrusted = t
 			// pi 自己已经把非法值归到 "default"，这里只是换成面板的命名。
 			treeFilter: TREE_FILTER_OF[manager.getTreeFilterMode()] ?? "default",
 			shareDestination: shareDestinationOf(manager.getGlobalSettings(), manager.getProjectSettings()),
+			showLinkUrls: manager.getShowLinkUrls(),
 		};
 	} catch {
 		return DEFAULT_PI_SETTINGS;

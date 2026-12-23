@@ -349,6 +349,7 @@
     "radiusAccountSignOut": "退出 Radius 登录",
     "radiusLoginTitle": "Radius 登录",
     "radiusApiKeyTitle": "Radius API Key",
+    "radiusManualCodeTitle": "粘贴重定向 URL",
     "radiusLoginAccount": "使用账号登录",
     "radiusLoginApiKey": "使用 API Key 登录",
     "radiusLoginMethodTitle": "选择 Radius 登录方式",

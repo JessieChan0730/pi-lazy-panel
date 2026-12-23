@@ -1,11 +1,12 @@
 /** Scrollable prompt preview owned by ContextUsageDialog; Esc only returns to its list. */
-import { getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Markdown } from "@earendil-works/pi-tui";
 import { matchesKeyId } from "../../config/keys.ts";
 import { t } from "../../i18n/index.ts";
 import type { KeyHint } from "../../types.ts";
 import { normalizeNewlines } from "../../utils/format.ts";
 import { boxContains, centeredRect, frame, overlayCentered, type BoxRect } from "../frame.ts";
+import { panelMarkdownTheme, type PanelMarkdownThemeOptions } from "../markdown-theme.ts";
 import { DIALOG_CLOSE_KEYS } from "./dialog-header.ts";
 
 interface PromptDetailSpec {
@@ -22,7 +23,10 @@ export class PromptDetailDialog {
 	/** 上一次绘制时这个方框在屏幕上的位置（`overlay()` 里记）；滚轮命中只认这一份。 */
 	private boxRect: BoxRect | undefined;
 
-	constructor(private readonly theme: Theme) {}
+	constructor(
+		private readonly theme: Theme,
+		private readonly markdown: PanelMarkdownThemeOptions = {},
+	) {}
 
 	get isOpen(): boolean {
 		return this.spec !== undefined;
@@ -86,7 +90,7 @@ export class PromptDetailDialog {
 		this.visible = Math.max(1, height - 2);
 		if (!this.cache || this.cache.width !== width) {
 			const text = normalizeNewlines(this.spec?.prompt || t("usage.emptyPrompt"));
-			const md = new Markdown(text, 1, 0, getMarkdownTheme());
+			const md = new Markdown(text, 1, 0, panelMarkdownTheme(this.markdown));
 			this.cache = { width, lines: md.render(Math.max(1, width - 2)) };
 		}
 		const all = this.cache.lines;

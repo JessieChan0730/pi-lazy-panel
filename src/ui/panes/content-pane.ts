@@ -13,13 +13,14 @@
  * lines are painted over the cached lines at render time, nothing is re-rendered.
  */
 
-import { getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Markdown, visibleWidth } from "@earendil-works/pi-tui";
 import { t } from "../../i18n/index.ts";
 import type { ContentBlock, SearchView } from "../../types.ts";
 import { formatTime } from "../../utils/format.ts";
 import { clamp } from "../../utils/indices.ts";
 import { fit, frame, metaBudget } from "../frame.ts";
+import { panelMarkdownTheme } from "../markdown-theme.ts";
 import { highlightLine, matchStyle, searchMeta } from "../search-highlight.ts";
 
 /** Body lines of the whole conversation plus where each block starts. */
@@ -87,12 +88,26 @@ export function applyContentHighlight(
 	return { lines, starts: base.starts, searchable: base.searchable };
 }
 
+export interface ContentLayoutOptions {
+	/** pi's `markdown.showLinkUrls`. */
+	showLinkUrls?: boolean;
+	/** Resolves a markdown link href against a session cwd (injected from the data layer). */
+	resolveLink?: (href: string, cwd: string) => string | undefined;
+	/** Directory used when a block carries no cwd (the panel's current working directory). */
+	fallbackCwd?: string;
+}
+
 /** Layout all blocks into body lines of exactly `inner` width. */
-export function layoutContent(blocks: ContentBlock[], inner: number, theme: Theme, highlightEntryId?: string): ContentLayout {
+export function layoutContent(
+	blocks: ContentBlock[],
+	inner: number,
+	theme: Theme,
+	highlightEntryId?: string,
+	options: ContentLayoutOptions = {},
+): ContentLayout {
 	const lines: string[] = [];
 	const searchable: boolean[] = [];
 	const starts = new Map<string, number>();
-	const mdTheme = getMarkdownTheme();
 	// One column of margin on each side of every message box.
 	const boxW = Math.max(10, inner - 2);
 	const textW = boxW - 4; // "│ " + " │"
@@ -108,6 +123,12 @@ export function layoutContent(blocks: ContentBlock[], inner: number, theme: Them
 		starts.set(block.entryId, lines.length);
 		push(renderBlockHeader(block, inner, theme, block.entryId === highlightEntryId), false);
 
+		const cwd = block.cwd ?? options.fallbackCwd;
+		const resolver = options.resolveLink && cwd ? (href: string) => options.resolveLink!(href, cwd) : undefined;
+		const mdTheme = panelMarkdownTheme({
+			...(options.showLinkUrls ? { showLinkUrls: true } : {}),
+			...(resolver ? { resolveLink: resolver } : {}),
+		});
 		const md = new Markdown(block.markdown, 0, 0, mdTheme);
 		let rendered: readonly string[];
 		try {

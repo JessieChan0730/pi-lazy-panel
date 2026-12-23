@@ -66,6 +66,10 @@ export interface ContextUsageDialogSpec {
 
 export interface ContextUsageDialogOptions {
 	theme: Theme;
+	/** pi's `markdown.showLinkUrls`. */
+	showLinkUrls?: boolean;
+	/** Resolves markdown link hrefs against the session cwd. */
+	resolveLink?: (href: string) => string | undefined;
 }
 
 /** Localised label of a category (`usage.<key>`). */
@@ -143,7 +147,10 @@ export class ContextUsageDialog {
 	private readonly detail: PromptDetailDialog;
 
 	constructor(private readonly o: ContextUsageDialogOptions) {
-		this.detail = new PromptDetailDialog(o.theme);
+		this.detail = new PromptDetailDialog(o.theme, {
+			...(o.showLinkUrls ? { showLinkUrls: true } : {}),
+			...(o.resolveLink ? { resolveLink: o.resolveLink } : {}),
+		});
 	}
 
 	/** True between `open` and `close`. */
